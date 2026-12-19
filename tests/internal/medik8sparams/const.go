@@ -18,6 +18,21 @@ const (
 	// suitable for local connected runs; CI and disconnected clusters can
 	// still override it with a mirrored image.
 	DefaultWorkloadImage = "registry.access.redhat.com/ubi9/ubi-minimal:latest"
+
+	// TrustedNamespacePrefix is the namespace prefix every medik8s operator
+	// trusts in addition to its own namespace (medik8s/common pkg/boundary
+	// DefaultTrustedPrefixes). The prefix namespace itself and every
+	// "<prefix>-*" namespace are honored; on OpenShift only cluster
+	// administrators can create them.
+	TrustedNamespacePrefix = "openshift-workload-availability"
+	// BoundaryObservationTimeout is how long the trusted-namespace boundary
+	// specs watch a tenant-namespace CR to prove the operator performs no
+	// privileged action on it.
+	BoundaryObservationTimeout = 2 * time.Minute
+	// BoundaryProcessingTimeout is how long the trusted-namespace boundary
+	// specs wait for a trusted CR's processing signals (conditions, events,
+	// finalizers).
+	BoundaryProcessingTimeout = 5 * time.Minute
 )
 
 // WorkloadImage is the container image used for test workload pods. Set

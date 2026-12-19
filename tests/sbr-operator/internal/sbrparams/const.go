@@ -651,6 +651,48 @@ const (
 	// NetworkPolicy's podSelector/peer selectors.
 	AgentAppLabelValue = "sbr-agent"
 
+	// Trusted-namespace boundary constants (RHWA-2455).
+
+	// SBRCleanupFinalizer is the finalizer the config controller adds to every
+	// StorageBasedRemediationConfig CR. Sourced from
+	// internal/controller/storagebasedremediationconfig_controller.go.
+	SBRCleanupFinalizer = "sbr-operator.medik8s.io/cleanup"
+
+	// AgentServiceAccountName is the ServiceAccount the config controller creates in the
+	// config CR's namespace for agent pods. A tenant-namespace config must never create it.
+	AgentServiceAccountName = "sbr-agent"
+
+	// AgentClusterRoleBindingPrefix is the naming prefix of the cluster-scoped
+	// ClusterRoleBinding binding the agent ServiceAccount to the bundle-provided agent role.
+	// Binding name = prefix + <config-namespace> + "-" + <config-name>.
+	AgentClusterRoleBindingPrefix = "sbr-agent-"
+
+	// AgentPrivilegedSCCClusterRoleBindingPrefix is the naming prefix of the cluster-scoped
+	// ClusterRoleBinding binding the agent ServiceAccount to the privileged SCC role.
+	// Binding name = prefix + <config-namespace>.
+	AgentPrivilegedSCCClusterRoleBindingPrefix = "sbr-operator-sbr-agent-privileged-scc-"
+
+	// DeviceInitJobSuffix is appended to the config name to form the device-init Job name.
+	DeviceInitJobSuffix = "-sbr-device-init"
+
+	// SBRCBoundaryTestName is the StorageBasedRemediationConfig name shared by the trusted
+	// and the tenant copies in the trusted-namespace boundary specs, so the two fixtures
+	// differ in namespace only.
+	SBRCBoundaryTestName = "test-sbrc-boundary"
+
+	// BoundaryTenantNamespace is the tenant namespace outside the trusted set where the
+	// boundary specs create foreign CRs.
+	BoundaryTenantNamespace = "sbr-boundary-tenant"
+
+	// BoundaryPrefixNamespace is the trusted namespace matching the
+	// openshift-workload-availability* prefix where the boundary specs prove prefix trust.
+	BoundaryPrefixNamespace = medik8sparams.TrustedNamespacePrefix + "-sbr-boundary"
+
+	// BoundaryMinWorkers is the minimum Ready worker count the remediation boundary spec
+	// needs: the agent on the target node skips its own node's CR, so a second agent must
+	// exist to process it.
+	BoundaryMinWorkers = 2
+
 	// RuntimeMetricsPort is the controller-runtime metrics port the agent NetworkPolicy allows
 	// ingress to, alongside AgentMetricsPort.
 	RuntimeMetricsPort = int32(8080)

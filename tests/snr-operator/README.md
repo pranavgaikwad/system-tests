@@ -395,3 +395,27 @@ and rapid successive changes.
 - **Environment**: Connected or disconnected
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:smoke" --focus="manages the agent DaemonSet NetworkPolicy" ./tests/snr-operator/...`
 - **Pass criteria**: `NetworkPolicy` exists, owned by the config CR, with the expected static rules; recreated after deletion; `ipBlock` egress rule tracks `EndpointHealthCheckUrl` through resolution, a DNS flip, and rapid changes, converging to and holding a single rule with no allow-all fallback. See [docs/TESTCASES/rhwa-1645.md](../../docs/TESTCASES/rhwa-1645.md).
+
+### 22. Trusted-Namespace Boundary: Manager Gate and Peer-Health Skip ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
+
+Verifies the CVE-2026-133354 controller-side guard on both SNR readers of
+`SelfNodeRemediation`. A trusted CR naming a synthetic node is processed by
+the manager to its `RemediationSkippedNodeNotFound` terminal state while the
+identical tenant CR keeps no phase, conditions, finalizer or events. The
+peer-health pair then isolates one worker's agent from the api-server only
+(blackhole routes to the api-server ClusterIPs, peers left reachable,
+`minPeersForRemediation` pinned to 1): with a trusted CR naming the node the
+peer reports unhealthy and the agent reboots it; with only a tenant CR
+naming it the peer skips it and the node keeps its boot ID, Ready state and
+creation timestamp through the window — surviving is itself proof a peer
+answered, because an unanswered consult self-fences after
+`maxTimeForNoPeersResponse` (30s). The foreign rejection breadth lives in
+the role_admission suite (RHWA-2453).
+
+- **Operators**: SNR fixed build (5.8 stream)
+- **Cluster**: ≥2 Ready workers (peer consult needs a peer)
+- **Storage**: None
+- **Environment**: Connected or disconnected
+- **Labels**: `tier:smoke` (manager gate) / `tier:resiliency` (peer-health pair, `disruption:destructive` — route injection and one reboot), `platform:any`, `component:remediation`, `frequency:presubmit|nightly`, `stability:candidate`
+- **Standalone**: `ginkgo --label-filter="operator:snr && stability:candidate" ./tests/snr-operator/...`
+- **Pass criteria**: Trusted CR reaches `RemediationSkippedNodeNotFound` with the `RemediationCannotStart` event; tenant CR stays inert; the isolated node with a trusted CR reboots (boot ID changes) and returns Ready; the isolated node with only a tenant CR keeps its boot ID, Ready state and creation timestamp; foreign CR inert throughout; blackhole routes and the `minPeersForRemediation` patch restored. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

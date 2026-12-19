@@ -20,6 +20,7 @@ for the person running the test, not for the test itself.
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
 | [`medik8s-controller-logs.sh`](medik8s-controller-logs.sh) | Live controller-manager logs for the remediation operators (FAR, SNR, SBR, MDR by default), filtered to the trusted-namespace gate's `Ignoring <Kind> in untrusted namespace` denial lines | [`rhwa-2453`](../../docs/TESTCASES/rhwa-2453.md) — the live signal that a controller *ignored* a foreign-namespace CR |
 | [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Live controller-manager logs for any medik8s operator, filtered to webhook/admission lines, plus the kube-apiserver audit log | [`rhwa-pr-411`](../../docs/TESTCASES/rhwa-pr-411.md) — the only live signal for an admission webhook *rejection*, since a denied create leaves no CR and no Event |
+| [`boundary-watch.sh`](boundary-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), the FAR/FARTemplate/SNR/SBR/SBRC/MDR CRs of every namespace with finalizers, condition reasons and phase, the privileged artifacts inside the test-owned boundary namespaces, and the operator pods | [RHWA-2455](../../docs/TESTCASES/rhwa-2455.md) — the trusted-namespace boundary specs of all four suites |
 
 ## `snr-watch.sh`
 
@@ -177,6 +178,43 @@ appended since the last one; the 100MB+ file is never re-downloaded. This needs
 `system:node-admins`-level access (the same as `oc adm node-logs`), plus `curl`, `jq` and
 `openssl` for the kubeconfig credential extraction; without them the audit half skips with
 a message and the pod-log half still works (`--no-audit` disables it explicitly).
+## `boundary-watch.sh`
+
+```bash
+watch -n 5 -d tools/watch/boundary-watch.sh   # Linux, or macOS with `brew install watch`
+tools/watch/boundary-watch.sh --loop          # anywhere, no `watch` needed
+tools/watch/boundary-watch.sh                 # one snapshot and exit
+```
+
+The script uses `oc` and POSIX `awk`. Its shell syntax supports Bash 3.2.
+Set `BOUNDARY_WATCH_NS` to select another operator namespace. The default is
+`openshift-workload-availability`.
+
+| Block | Shows |
+|---|---|
+| Nodes | Name, Ready, cordon, first 8 chars of `status.nodeInfo.bootID`, taint keys |
+| Boundary CRs | Every `FenceAgentsRemediation`, `FenceAgentsRemediationTemplate`, `SelfNodeRemediation`, `StorageBasedRemediation`, `StorageBasedRemediationConfig` and `MachineDeletionRemediation` across all namespaces, with namespace, name, finalizers, condition reasons and phase |
+| Boundary-namespace artifacts | Inside every namespace labelled `test.medik8s.io/boundary-test=true` (the namespaces `helpers.EnsureLabeledNamespace` creates): ServiceAccounts, PVCs, DaemonSets, NetworkPolicies, Jobs, and any ClusterRoleBinding whose name contains the namespace |
+| Operator pods | The pods of the operator namespace with their ages |
+
+What must and must not change during a trusted-namespace boundary run:
+
+- A foreign-namespace CR must keep `-` in FINALIZERS, REASONS and PHASE forever.
+  Anything appearing there means a controller processed it — the regression.
+- Trusted copies flip REASONS to the operator's terminal reasons
+  (`RemediationCannotStartNodeNotFound`, `RemediationFinishedNodeNotFound`,
+  `RemediationSkippedNodeNotFound`), and trusted SBR remediation CRs gain
+  `medik8s.io/sbr-remediation-finalizer`.
+- The trusted SBR remediation cordons its target (`CORDON` flips to `YES`) and
+  uncordons when the CR is deleted; the boot ID never changes in a detect-only
+  fixture.
+- The boundary-namespace artifacts block must stay empty: any `sbr-agent`
+  ServiceAccount, DaemonSet, PVC, NetworkPolicy or Job inside a boundary
+  namespace, or any ClusterRoleBinding named after one, is the critical
+  CVE finding firing.
+- In the SNR peer-health spec, a rebooting node shows Ready → Unknown, then
+  the unreachable/not-ready taints, then the boot ID changes as it comes back.
+  Record the boot IDs before the run: they are what the assertions compare.
 
 ## Adding one
 

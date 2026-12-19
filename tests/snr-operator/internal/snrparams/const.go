@@ -176,6 +176,47 @@ const (
 	// OutOfServiceTaint remediation strategy (standard K8s taint).
 	OutOfServiceTaintKey = "node.kubernetes.io/out-of-service"
 
+	// Trusted-namespace boundary constants (RHWA-2455).
+
+	// SNRConditionProcessing is the condition type set while the manager processes an SNR CR.
+	SNRConditionProcessing = "Processing"
+
+	// SNRConditionSucceeded is the condition type reporting the SNR CR's outcome.
+	SNRConditionSucceeded = "Succeeded"
+
+	// SNRReasonRemediationStarted is the condition reason set when remediation starts.
+	SNRReasonRemediationStarted = "RemediationStarted"
+
+	// SNRReasonNodeNotFound is the condition reason set when the target node does not exist.
+	SNRReasonNodeNotFound = "RemediationSkippedNodeNotFound"
+
+	// SNREventRemediationCannotStart is the Warning event reason emitted when the target
+	// node does not exist.
+	SNREventRemediationCannotStart = "RemediationCannotStart"
+
+	// SNRUntrustedNamespaceLogMsg is the log line the reconciler and the peer-health
+	// server emit for an SNR CR outside the trusted namespaces. The peer-health boundary
+	// spec asserts it in the peer agents' logs because the gRPC health verdict leaves no
+	// API-visible trace.
+	SNRUntrustedNamespaceLogMsg = "Ignoring SelfNodeRemediation in untrusted namespace"
+
+	// BoundaryNodeName is the synthetic node name the boundary spec uses for SNR CRs. It
+	// must never match a real node; the spec asserts that first.
+	BoundaryNodeName = "snr-boundary-nonexistent-node"
+
+	// BoundaryTenantNamespace is the tenant namespace outside the trusted set where the
+	// boundary specs create foreign SNR CRs.
+	BoundaryTenantNamespace = "snr-boundary-tenant"
+
+	// BoundaryPeerHealthMinPeers is the minPeersForRemediation value the peer-health
+	// boundary specs pin: one peer verdict must suffice for both the reboot and the
+	// no-reboot side of the counterfactual.
+	BoundaryPeerHealthMinPeers = int64(1)
+
+	// BoundaryLogWindow is how far back the peer-health boundary spec scans agent logs
+	// for the untrusted-namespace message.
+	BoundaryLogWindow = 5 * time.Minute
+
 	// MinReadyMasterNodes is the minimum number of Ready master nodes
 	// required for master remediation tests (etcd quorum safety).
 	MinReadyMasterNodes = 3

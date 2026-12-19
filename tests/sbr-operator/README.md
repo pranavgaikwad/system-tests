@@ -758,3 +758,26 @@ tools/watch/sbr-watch.sh --loop -n 5
 
 Run one disruptive case at a time. These draft cases require the proposed SBR feature and do not claim a passing live run.
 Version upgrades, power loss, journal contents, workload recovery, and reboot mechanism attribution remain outside scope.
+
+### 26. Trusted-Namespace Boundary: Config Minting, Agent Fence Gate, and Prefix Trust ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
+
+Verifies the CVE-2026-133354 controller-side guard on both SBR CR kinds. A
+detect-only `StorageBasedRemediationConfig` in `openshift-workload-availability`
+is fully processed (agent ServiceAccount, both agent ClusterRoleBindings,
+DaemonSet ready, cleanup finalizer) while the identical config in a
+tenant namespace mints nothing. With those agents deployed, a
+`StorageBasedRemediation` naming a real worker cordons it when trusted
+(operator namespace or `openshift-workload-availability*` prefix), and stays
+completely inert when tenant-created: no finalizer, no conditions, no events,
+no cordon, no out-of-service taint, no reboot. Detect-only keeps the trusted
+cycle at the cordon step; the full destructive remediation stays covered by
+test 88737/88879. The foreign remediation-kind rejection breadth across all
+four operators lives in the role_admission suite (RHWA-2453).
+
+- **Operators**: SBR fixed build (5.8 stream)
+- **Cluster**: ≥2 schedulable workers without SBR controller pods (the agent on the target node skips its own node's CR)
+- **Storage**: ReadWriteMany (CephFS auto-discovered, or `SBR_STORAGE_CLASS`)
+- **Environment**: Connected or disconnected
+- **Labels**: `tier:smoke` (config spec) / `tier:acceptance` (remediation specs, `disruption:destructive` — cordon), `platform:any`, `frequency:presubmit|nightly`, `stability:candidate`
+- **Standalone**: `ginkgo --label-filter="operator:sbr && stability:candidate" ./tests/sbr-operator/...`
+- **Pass criteria**: Trusted config carries `sbr-operator.medik8s.io/cleanup` and mints `sbr-agent` ServiceAccount plus both ClusterRoleBindings; tenant config and namespace stay artifact-free for the 2-minute window; trusted remediation gains `medik8s.io/sbr-remediation-finalizer` and cordons the target, tenant CR gains nothing and the node stays untouched; both trusted cycles release their finalizer and uncordon; boot IDs never change. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

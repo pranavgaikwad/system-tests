@@ -166,4 +166,24 @@ const (
 	// MachineAPINamespace is the namespace holding Machine API resources, which MDR consumes
 	// and the must-gather image collects.
 	MachineAPINamespace = "openshift-machine-api"
+
+	// Trusted-namespace boundary constants (RHWA-2455).
+
+	// MDREventRemediationCannotStart is the Warning event reason emitted when the target
+	// node does not exist.
+	MDREventRemediationCannotStart = "RemediationCannotStart"
+
+	// MDREventTargetNodeFailedMessage is the message of the RemediationCannotStart event
+	// emitted when the target node does not exist.
+	MDREventTargetNodeFailedMessage = "Could not get remediation target Node"
+
+	// MDRBoundaryTestName is the MDR CR name shared by the trusted, machine-api, and tenant
+	// copies in the boundary spec, so the fixtures differ in namespace only. MDR treats a
+	// remediation's name as the node it targets, so this must never match a real node; the
+	// spec asserts that first.
+	MDRBoundaryTestName = "mdr-boundary-nonexistent-node"
+
+	// BoundaryTenantNamespace is the tenant namespace outside the trusted set where the
+	// boundary spec creates foreign MDR CRs.
+	BoundaryTenantNamespace = "mdr-boundary-tenant"
 )

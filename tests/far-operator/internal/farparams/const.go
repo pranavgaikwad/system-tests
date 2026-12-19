@@ -246,6 +246,54 @@ const (
 	NHCUnhealthyDuration = "30s"
 	// NHCEnabledPhase is the phase reported when NHC watches selected nodes.
 	NHCEnabledPhase = "Enabled"
+
+	// Trusted-namespace boundary constants (RHWA-2455).
+
+	// FARConditionStatusValidationSucceeded is the condition type the template reconciler
+	// sets after running fence agent status validation for a template's nodes.
+	FARConditionStatusValidationSucceeded = "FenceAgentStatusValidationSucceeded"
+
+	// FARReasonValidationFailed is the condition reason set when fence agent status
+	// validation fails for at least one node.
+	FARReasonValidationFailed = "ValidationFailed"
+
+	// FARReasonValidationInProgress is the condition reason set while validation is running.
+	FARReasonValidationInProgress = "ValidationInProgress"
+
+	// FARStatusValidationSample is the statusValidationSample value used by the boundary
+	// spec: every named node is validated.
+	FARStatusValidationSample = "100%"
+
+	// FARTemplateStatusValidationFailed is the status field holding per-node validation
+	// errors on a FenceAgentsRemediationTemplate.
+	FARTemplateStatusValidationFailed = "validationFailed"
+
+	// FARReasonNodeNotFound is the condition reason set when the FAR CR's name matches
+	// no node in the cluster.
+	FARReasonNodeNotFound = "RemediationFinishedNodeNotFound"
+
+	// FAREventNodeNotFound is the Warning event reason emitted when the FAR CR's name
+	// matches no node in the cluster.
+	FAREventNodeNotFound = "NodeNotFound"
+
+	// BoundaryNodeName is the synthetic node name the boundary specs use for FAR and
+	// FARTemplate CRs. It must never match a real node; the specs assert that first.
+	BoundaryNodeName = "far-boundary-nonexistent-node"
+
+	// BoundaryRemediationTestName is the FAR CR name shared by the trusted and tenant
+	// copies in the boundary spec, so the two fixtures differ in namespace only.
+	BoundaryRemediationTestName = BoundaryNodeName
+
+	// BoundaryTemplateName is the FARTemplate name shared by the trusted and tenant copies.
+	BoundaryTemplateName = "far-boundary-template"
+
+	// BoundaryTenantNamespace is the tenant namespace outside the trusted set where the
+	// boundary spec creates foreign CRs.
+	BoundaryTenantNamespace = "far-boundary-tenant"
+
+	// BoundaryPrefixNamespace is the trusted namespace matching the
+	// openshift-workload-availability* prefix where the boundary spec proves prefix trust.
+	BoundaryPrefixNamespace = medik8sparams.TrustedNamespacePrefix + "-far-boundary"
 )
 
 // WorkloadTestImage is the container image used for test workload pods.
