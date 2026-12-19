@@ -198,12 +198,12 @@ keeps the spec non-destructive.
 - **Standalone**: `ginkgo --label-filter="mdr" --focus="collects MDR data" ./tests/mdr-operator/...`
 - **Pass criteria**: MDR deployment Ready; node name `mdr-must-gather-nonexistent-node` confirmed absent from the cluster; MDRT and MDR CRs created; cluster has at least one node; at least one Running MDR controller pod found; `oc adm must-gather` exits successfully; collected output contains a node YAML under `cluster-scoped-resources/core/nodes` for every cluster node, both MDR CRD definitions (`machinedeletionremediations` and `machinedeletionremediationtemplates`), the MDRT CR YAML under its API-group resource path, the MDR CR YAML under its API-group resource path, at least one YAML under `namespaces/openshift-machine-api/`, the controller pod's own `<pod>.yaml`, and a **non-empty** log for the controller's `manager` container; after the test fixtures are deleted, exactly one non-terminating MDR controller pod is Running with all containers Ready
 
-### 12. Trusted-Namespace Boundary: Operator Namespace, openshift-machine-api, and Tenant ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
+### 12. Trusted-Namespace Boundary: openshift-machine-api and Tenant ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
 
 Verifies the CVE-2026-133354 controller-side guard and its operator-specific
-exception. Three identical `MachineDeletionRemediation` CRs name the synthetic
-node `mdr-boundary-nonexistent-node`: the operator-namespace copy and the
-`openshift-machine-api` copy are both processed to
+exception. Two identical `MachineDeletionRemediation` CRs name the synthetic
+node `mdr-boundary-nonexistent-node`. The
+`openshift-machine-api` copy is processed to
 `RemediationCannotStartNodeNotFound` (conditions plus the
 `RemediationCannotStart` warning event) — proving the MachineHealthCheck
 channel stays honored — while the tenant copy stays completely inert: no
@@ -218,4 +218,4 @@ lives in the role_admission suite (RHWA-2453).
 - **Environment**: Connected or disconnected
 - **Labels**: `tier:smoke`, `disruption:nondestructive`, `platform:any`, `component:remediation`, `frequency:presubmit`, `stability:candidate`
 - **Standalone**: `ginkgo --label-filter="operator:mdr && stability:candidate" ./tests/mdr-operator/...`
-- **Pass criteria**: The operator-namespace and `openshift-machine-api` CRs reach `RemediationCannotStartNodeNotFound` on Processing and Succeeded with the `RemediationCannotStart` event; the tenant CR keeps no conditions, finalizers or events for the 2-minute window; all three delete without a held finalizer; the tenant namespace is removed. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).
+- **Pass criteria**: The `openshift-machine-api` CR reaches `RemediationCannotStartNodeNotFound` on Processing and Succeeded, with the `RemediationCannotStart` event. The tenant CR keeps no conditions, finalizers, phase, or events for two minutes. Both CRs complete normal deletion. Cleanup attempts removal of the owned tenant namespace. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

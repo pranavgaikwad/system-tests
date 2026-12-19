@@ -193,8 +193,8 @@ Set `BOUNDARY_WATCH_NS` to select another operator namespace. The default is
 | Block | Shows |
 |---|---|
 | Nodes | Name, Ready, cordon, first 8 chars of `status.nodeInfo.bootID`, taint keys |
-| Boundary CRs | Every `FenceAgentsRemediation`, `FenceAgentsRemediationTemplate`, `SelfNodeRemediation`, `StorageBasedRemediation`, `StorageBasedRemediationConfig` and `MachineDeletionRemediation` across all namespaces, with namespace, name, finalizers, condition reasons and phase |
-| Boundary-namespace artifacts | Inside every namespace labelled `test.medik8s.io/boundary-test=true` (the namespaces `helpers.EnsureLabeledNamespace` creates): ServiceAccounts, PVCs, DaemonSets, NetworkPolicies, Jobs, and any ClusterRoleBinding whose name contains the namespace |
+| Boundary CRs | Each kind is read separately across all namespaces: `FenceAgentsRemediation`, `FenceAgentsRemediationTemplate`, `SelfNodeRemediation`, `StorageBasedRemediation`, `StorageBasedRemediationConfig`, and `MachineDeletionRemediation`. Columns show namespace, name, finalizers, condition reasons, and phase. A failed read reports its error instead of `none`. |
+| Boundary-namespace artifacts | Only SBR's exact generated names inside namespaces labelled `test.medik8s.io/boundary-test=true`. The account is `sbr-agent`. The claim is `test-sbrc-boundary-shared-storage`. The DaemonSet and NetworkPolicy are `sbr-agent-test-sbrc-boundary`. The Job is `test-sbrc-boundary-sbr-device-init`. The bindings are `sbr-agent-<namespace>-test-sbrc-boundary` and `sbr-operator-sbr-agent-privileged-scc-<namespace>`. Standard accounts are excluded. Read errors remain visible. |
 | Operator pods | The pods of the operator namespace with their ages |
 
 What must and must not change during a trusted-namespace boundary run:
@@ -208,10 +208,10 @@ What must and must not change during a trusted-namespace boundary run:
 - The trusted SBR remediation cordons its target (`CORDON` flips to `YES`) and
   uncordons when the CR is deleted; the boot ID never changes in a detect-only
   fixture.
-- The boundary-namespace artifacts block must stay empty: any `sbr-agent`
-  ServiceAccount, DaemonSet, PVC, NetworkPolicy or Job inside a boundary
-  namespace, or any ClusterRoleBinding named after one, is the critical
-  CVE finding firing.
+- No resource row should appear in the artifact block.
+  The script selects only the seven SBR names listed above.
+  Namespace headings are not findings.
+  A read error means the script could not check that resource.
 - In the SNR peer-health spec, a rebooting node shows Ready → Unknown, then
   the unreachable/not-ready taints, then the boot ID changes as it comes back.
   Record the boot IDs before the run: they are what the assertions compare.

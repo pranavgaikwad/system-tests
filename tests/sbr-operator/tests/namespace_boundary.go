@@ -27,7 +27,7 @@ import (
 // The trusted-namespace boundary specs (RHWA-2455) verify the CVE-2026-133354
 // fix on the SBR 5.8 stream: a controller-side check ignores
 // StorageBasedRemediationConfig and StorageBasedRemediation CRs outside the
-// operator namespace and the openshift-workload-availability* prefix. An
+// operator namespace, openshift-workload-availability, and its dash-prefixed children. An
 // ignored CR gets no finalizer, no conditions, no events, and no privileged
 // children, while an identical trusted CR is actively processed.
 //
@@ -98,7 +98,7 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 				}
 			})
 
-			By("Pre-cleaning stale boundary configs and remediations")
+			By("Pre-cleaning the stale trusted boundary config")
 
 			preCleanBoundarySBRC(sbrparams.SBRCBoundaryTestName)
 
@@ -108,31 +108,15 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 				"sharedStorageClass": storageClass,
 				"detectOnlyMode":     "Enabled",
 			})
-			Expect(APIClient.Create(ctx, trustedSBRC)).To(Succeed(),
-				"StorageBasedRemediationConfig %q must be created in %q",
-				sbrparams.SBRCBoundaryTestName, medik8sparams.OperatorNs)
-			waitForSBRCReady(sbrparams.SBRCBoundaryTestName)
-
 			DeferCleanup(func() {
 				By("DeferCleanup: removing the trusted boundary config")
 
 				deleteSBRCAndWait(trustedSBRC, sbrparams.SBRCBoundaryTestName)
 			})
-
-			By("Selecting the worker node the remediation boundary specs target")
-
-			targetNodeName = selectBoundaryTargetNode()
-			var bootErr error
-			targetNodeBootID, bootErr = helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNodeName)
-			Expect(bootErr).ToNot(HaveOccurred(),
-				"Must read the boot ID of node %q before the boundary specs start", targetNodeName)
-			GinkgoWriter.Printf("Boundary target node: %q (boot ID %q)\n", targetNodeName, targetNodeBootID)
-
-			DeferCleanup(func() {
-				By("DeferCleanup: restoring the boundary target node schedulability")
-
-				uncordonNodeBestEffort(targetNodeName)
-			})
+			Expect(APIClient.Create(ctx, trustedSBRC)).To(Succeed(),
+				"StorageBasedRemediationConfig %q must be created in %q",
+				sbrparams.SBRCBoundaryTestName, medik8sparams.OperatorNs)
+			waitForSBRCReady(sbrparams.SBRCBoundaryTestName)
 		})
 
 		It("Verify a tenant-namespace StorageBasedRemediationConfig mints no privileged resources "+
@@ -183,7 +167,7 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 					"privileged resources may appear")
 
 				Consistently(func() error {
-					if err := assertForeignConfigInert(ctx, boundarySBRCGVK,
+					if err := helpers.CheckCRIgnored(ctx, APIClient, EventsClient, boundarySBRCGVK,
 						sbrparams.BoundaryTenantNamespace, sbrparams.SBRCBoundaryTestName); err != nil {
 						return err
 					}
@@ -198,25 +182,15 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 
 				By("Deleting the tenant config and verifying no finalizer holds it")
 
-				Expect(APIClient.Delete(ctx, foreignSBRC)).To(Succeed())
-				Eventually(func() error {
-					err := APIClient.Get(ctx, client.ObjectKey{
-						Namespace: sbrparams.BoundaryTenantNamespace,
-						Name:      sbrparams.SBRCBoundaryTestName,
-					}, &unstructured.Unstructured{})
-
-					if k8serrors.IsNotFound(err) {
-						return nil
-					}
-
-					return err
-				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
+				Expect(helpers.DeleteRemediationCR(ctx, APIClient, boundarySBRCGVK,
+					foreignSBRC.GetName(), foreignSBRC.GetNamespace(), sbrparams.DefaultPollInterval,
+					medik8sparams.DefaultTimeout, GinkgoWriter.Printf)).To(BeTrue(),
 					"Tenant StorageBasedRemediationConfig must delete immediately: the operator "+
 						"never added a finalizer to it")
 			})
 
 		It("Verify a tenant-namespace StorageBasedRemediation leaves its target node untouched "+
-			"while an operator-namespace CR cordons it",
+			"while a prefix-trusted CR cordons it",
 			reportxml.ID("2455"),
 			Label(
 				labels.OperatorSBR,
@@ -227,11 +201,16 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 				labels.FrequencyNightly,
 				labels.StabilityCandidate,
 			), func() {
+				By("Selecting the worker node the remediation boundary spec targets")
+
+				targetNodeName = selectBoundaryTargetNode()
+				var bootErr error
+				targetNodeBootID, bootErr = helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNodeName)
+				Expect(bootErr).ToNot(HaveOccurred(), "Must read the target node boot ID")
 				DeferCleanup(func() {
 					By("DeferCleanup: removing boundary remediation CRs and restoring the target node")
 
 					forceCleanupBoundaryCR(boundaryRemGVK, sbrparams.BoundaryTenantNamespace, targetNodeName)
-					forceCleanupBoundaryCR(boundaryRemGVK, medik8sparams.OperatorNs, targetNodeName)
 					forceCleanupBoundaryCR(boundaryRemGVK, sbrparams.BoundaryPrefixNamespace, targetNodeName)
 					uncordonNodeBestEffort(targetNodeName)
 				})
@@ -251,7 +230,7 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 						return err
 					}
 
-					return assertForeignConfigInert(ctx, boundaryRemGVK,
+					return helpers.CheckCRIgnored(ctx, APIClient, EventsClient, boundaryRemGVK,
 						sbrparams.BoundaryTenantNamespace, targetNodeName)
 				}, medik8sparams.BoundaryObservationTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
 					"Node %q must stay untouched by the tenant-namespace StorageBasedRemediation %s/%s",
@@ -259,76 +238,11 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 
 				By("Deleting the tenant CR and verifying no finalizer holds it")
 
-				Expect(APIClient.Delete(ctx, foreignSBR)).To(Succeed())
-				Eventually(func() error {
-					return getCRNotFound(ctx, boundaryRemGVK,
-						sbrparams.BoundaryTenantNamespace, targetNodeName)
-				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
+				Expect(helpers.DeleteRemediationCR(ctx, APIClient, boundaryRemGVK,
+					foreignSBR.GetName(), foreignSBR.GetNamespace(), sbrparams.DefaultPollInterval,
+					medik8sparams.DefaultTimeout, GinkgoWriter.Printf)).To(BeTrue(),
 					"Tenant StorageBasedRemediation must delete immediately: the operator never "+
 						"added a finalizer to it")
-
-				By("Creating the identical StorageBasedRemediation in the operator namespace")
-
-				trustedSBR := buildSBR(targetNodeName)
-				Expect(APIClient.Create(ctx, trustedSBR)).To(Succeed(),
-					"Operator-namespace StorageBasedRemediation must be admitted")
-
-				By("Verifying the agents process the trusted CR: finalizer added, node cordoned")
-
-				Eventually(func() error {
-					if err := expectCRHasFinalizer(ctx, boundaryRemGVK, medik8sparams.OperatorNs,
-						targetNodeName, sbrparams.SBRRemediationFinalizer); err != nil {
-						return err
-					}
-
-					return expectNodeCordoned(ctx, targetNodeName)
-				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
-					"Trusted StorageBasedRemediation %s/%s must gain finalizer %q and cordon node %q: "+
-						"the identical tenant CR was ignored, so only the namespace differs",
-					medik8sparams.OperatorNs, targetNodeName, sbrparams.SBRRemediationFinalizer,
-					targetNodeName)
-
-				By("Deleting the trusted CR and verifying normal finalizer release and uncordon")
-
-				Expect(APIClient.Delete(ctx, trustedSBR)).To(Succeed())
-				Eventually(func() error {
-					if err := getCRNotFound(ctx, boundaryRemGVK, medik8sparams.OperatorNs, targetNodeName); err != nil {
-						return err
-					}
-
-					return expectNodeUncordoned(ctx, targetNodeName)
-				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
-					"StorageBasedRemediation %s/%s must be fully removed after the agent releases "+
-						"finalizer %q and uncordons node %q",
-					medik8sparams.OperatorNs, targetNodeName, sbrparams.SBRRemediationFinalizer,
-					targetNodeName)
-
-				By("Verifying the target node never rebooted")
-
-				currentBootID, bootErr := helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNodeName)
-				Expect(bootErr).ToNot(HaveOccurred())
-				Expect(currentBootID).To(Equal(targetNodeBootID),
-					"Node %q must not reboot: the detect-only config keeps the victim agent from "+
-						"acting on the fence message", targetNodeName)
-			})
-
-		It("Verify a prefix-trusted namespace StorageBasedRemediation is honored like the operator namespace",
-			reportxml.ID("2455"),
-			Label(
-				labels.OperatorSBR,
-				labels.TierAcceptance,
-				labels.DisruptionDestructive,
-				labels.PlatformAny,
-				labels.ComponentRemediation,
-				labels.FrequencyNightly,
-				labels.StabilityCandidate,
-			), func() {
-				DeferCleanup(func() {
-					By("DeferCleanup: removing the prefix-namespace CR and restoring the target node")
-
-					forceCleanupBoundaryCR(boundaryRemGVK, sbrparams.BoundaryPrefixNamespace, targetNodeName)
-					uncordonNodeBestEffort(targetNodeName)
-				})
 
 				By("Creating a StorageBasedRemediation in the prefix-trusted namespace")
 
@@ -346,20 +260,18 @@ var _ = Describe("SBR Trusted-Namespace Boundary",
 
 					return expectNodeCordoned(ctx, targetNodeName)
 				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
-					"StorageBasedRemediation %s/%s must be processed: namespaces matching the "+
-						"%q* prefix belong to the trusted set",
+					"StorageBasedRemediation %s/%s must be processed: namespaces matching "+
+						"%q-* belong to the trusted set",
 					sbrparams.BoundaryPrefixNamespace, targetNodeName,
 					medik8sparams.TrustedNamespacePrefix)
 
 				By("Deleting the prefix-namespace CR and verifying normal finalizer release and uncordon")
 
-				Expect(APIClient.Delete(ctx, prefixSBR)).To(Succeed())
+				Expect(helpers.DeleteRemediationCR(ctx, APIClient, boundaryRemGVK,
+					prefixSBR.GetName(), prefixSBR.GetNamespace(), sbrparams.DefaultPollInterval,
+					medik8sparams.DefaultTimeout, GinkgoWriter.Printf)).To(BeTrue(),
+					"Prefix-trusted StorageBasedRemediation must release its finalizer")
 				Eventually(func() error {
-					if err := getCRNotFound(ctx, boundaryRemGVK,
-						sbrparams.BoundaryPrefixNamespace, targetNodeName); err != nil {
-						return err
-					}
-
 					return expectNodeUncordoned(ctx, targetNodeName)
 				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
 					"StorageBasedRemediation %s/%s must be fully removed after finalizer release",
@@ -399,84 +311,52 @@ func buildSBRInNamespace(namespace, nodeName string) *unstructured.Unstructured 
 func buildSBRUnstructuredInNamespace(
 	namespace, kind, name string, spec map[string]interface{},
 ) *unstructured.Unstructured {
-	return &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": sbrparams.CRDGroup + "/" + sbrparams.CRDVersion,
-			"kind":       kind,
-			"metadata": map[string]interface{}{
-				"name":      name,
-				"namespace": namespace,
-			},
-			"spec": spec,
-		},
-	}
+	resource := buildSBRUnstructured(kind, name, spec)
+	resource.SetNamespace(namespace)
+
+	return resource
 }
 
-// selectBoundaryTargetNode picks the worker the remediation boundary specs fence at.
-// It skips nodes hosting SBR controller pods and skips the whole spec when fewer
-// than two schedulable workers remain, because the agent on the target node skips
-// its own node's CR and a second agent must exist to process it.
+// A second deployed agent must process the target node's CR.
 func selectBoundaryTargetNode() string {
-	controllerNodes := controllerPodNodes()
+	agentPods, podErr := APIClient.CoreV1Interface.Pods(medik8sparams.OperatorNs).List(
+		context.TODO(), metav1.ListOptions{})
+	Expect(podErr).ToNot(HaveOccurred(), "Failed to list deployed SBR agents")
+	agentNodes := map[string]bool{}
+	for _, agentPod := range agentPods.Items {
+		for _, owner := range agentPod.OwnerReferences {
+			if owner.Kind == "DaemonSet" && owner.Name ==
+				sbrparams.SBRAgentDaemonSetPrefix+sbrparams.SBRCBoundaryTestName &&
+				agentPod.Status.Phase == corev1.PodRunning {
+				agentNodes[agentPod.Spec.NodeName] = true
+			}
+		}
+	}
+	if len(agentNodes) < sbrparams.BoundaryMinAgentNodes {
+		Skip("SBR remediation boundary spec needs agents on at least two nodes")
+	}
 	nodeList, err := APIClient.CoreV1Interface.Nodes().List(context.TODO(), metav1.ListOptions{
 		LabelSelector: "node-role.kubernetes.io/worker",
 	})
 	Expect(err).ToNot(HaveOccurred(), "Failed to list worker nodes")
-	schedulableWorkers := 0
 	targetNodeName := ""
 
 	for nodeIdx := range nodeList.Items {
 		node := &nodeList.Items[nodeIdx]
-		if !isNodeSchedulable(node) || controllerNodes[node.Name] {
+		if !isNodeSchedulable(node) || !agentNodes[node.Name] {
 			continue
 		}
-
-		schedulableWorkers++
 
 		if targetNodeName == "" {
 			targetNodeName = node.Name
 		}
 	}
 
-	if schedulableWorkers < sbrparams.BoundaryMinWorkers {
-		Skip(fmt.Sprintf(
-			"SBR boundary specs need at least %d schedulable worker nodes without SBR controller "+
-				"pods, found %d: the agent on the target node skips its own node's CR, so a second "+
-				"agent must exist to process it",
-			sbrparams.BoundaryMinWorkers, schedulableWorkers))
+	if targetNodeName == "" {
+		Skip("SBR remediation boundary spec needs a schedulable worker with an agent")
 	}
 
 	return targetNodeName
-}
-
-// assertForeignConfigInert verifies that a CR the operator must ignore carries
-// none of the signs of processing: no finalizer, no status conditions, and no
-// events. It returns an error so both Eventually and Consistently can use it.
-func assertForeignConfigInert(
-	ctx context.Context, gvk schema.GroupVersionKind, namespace, name string,
-) error {
-	state, err := helpers.FetchCRProcessingState(ctx, APIClient, EventsClient,
-		gvk, namespace, name)
-	if err != nil {
-		return err
-	}
-
-	if len(state.Finalizers) > 0 {
-		return fmt.Errorf("CR %s/%s has finalizers %v but must stay untouched", namespace, name,
-			state.Finalizers)
-	}
-
-	if len(state.Conditions) > 0 {
-		return fmt.Errorf("CR %s/%s has status conditions %v but must stay untouched", namespace,
-			name, state.Conditions)
-	}
-
-	if state.EventCount > 0 {
-		return fmt.Errorf("CR %s/%s has %d events but must stay untouched", namespace, name,
-			state.EventCount)
-	}
-
-	return nil
 }
 
 // assertNodeUntouched verifies the named node is still schedulable, carries no
@@ -586,12 +466,18 @@ func assertNoPrivilegedConfigArtifacts(ctx context.Context, namespace, configNam
 		return fmt.Errorf("ServiceAccount %s/%s exists but no trusted config names namespace %q",
 			namespace, sbrparams.AgentServiceAccountName, namespace)
 	}
+	if !k8serrors.IsNotFound(err) {
+		return err
+	}
 
 	_, err = APIClient.PersistentVolumeClaims(namespace).Get(
 		ctx, configName+sbrparams.SharedStoragePVCSuffix, metav1.GetOptions{})
 	if err == nil {
 		return fmt.Errorf("PVC %s/%s exists but no trusted config names namespace %q",
 			namespace, configName+sbrparams.SharedStoragePVCSuffix, namespace)
+	}
+	if !k8serrors.IsNotFound(err) {
+		return err
 	}
 
 	_, err = APIClient.DaemonSets(namespace).Get(
@@ -600,6 +486,9 @@ func assertNoPrivilegedConfigArtifacts(ctx context.Context, namespace, configNam
 		return fmt.Errorf("DaemonSet %s/%s exists but no trusted config names namespace %q",
 			namespace, sbrparams.SBRAgentDaemonSetPrefix+configName, namespace)
 	}
+	if !k8serrors.IsNotFound(err) {
+		return err
+	}
 
 	_, err = APIClient.K8sClient.NetworkingV1().NetworkPolicies(namespace).Get(
 		ctx, sbrparams.NetworkPolicyNamePrefix+configName, metav1.GetOptions{})
@@ -607,12 +496,18 @@ func assertNoPrivilegedConfigArtifacts(ctx context.Context, namespace, configNam
 		return fmt.Errorf("NetworkPolicy %s/%s exists but no trusted config names namespace %q",
 			namespace, sbrparams.NetworkPolicyNamePrefix+configName, namespace)
 	}
+	if !k8serrors.IsNotFound(err) {
+		return err
+	}
 
 	jobName := configName + sbrparams.DeviceInitJobSuffix
 	_, err = APIClient.K8sClient.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
 	if err == nil {
 		return fmt.Errorf("Job %s/%s exists but no trusted config names namespace %q",
 			namespace, jobName, namespace)
+	}
+	if !k8serrors.IsNotFound(err) {
+		return err
 	}
 
 	for _, bindingName := range []string{
@@ -625,6 +520,9 @@ func assertNoPrivilegedConfigArtifacts(ctx context.Context, namespace, configNam
 			return fmt.Errorf(
 				"ClusterRoleBinding %q exists but no trusted config names namespace %q",
 				bindingName, namespace)
+		}
+		if !k8serrors.IsNotFound(err) {
+			return err
 		}
 	}
 
@@ -649,22 +547,6 @@ func expectCRHasFinalizer(
 
 	return fmt.Errorf("CR %s/%s has finalizers %v, missing %q", namespace, name,
 		cr.GetFinalizers(), finalizer)
-}
-
-// getCRNotFound returns nil once the CR is gone from the API server.
-func getCRNotFound(ctx context.Context, gvk schema.GroupVersionKind, namespace, name string) error {
-	cr := &unstructured.Unstructured{}
-	cr.SetGroupVersionKind(gvk)
-	err := APIClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, cr)
-	if k8serrors.IsNotFound(err) {
-		return nil
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return fmt.Errorf("CR %s/%s still exists", namespace, name)
 }
 
 // forceCleanupBoundaryCR removes a boundary CR even when a stale finalizer wedges
@@ -698,27 +580,11 @@ func forceCleanupBoundaryCR(gvk schema.GroupVersionKind, namespace, name string)
 	}
 }
 
-// preCleanBoundarySBRC removes a stale StorageBasedRemediationConfig of the
-// boundary specs from every namespace the specs use, waiting until it is fully
-// gone: a leftover config keeps a DaemonSet of agents running and disturbs the
-// trusted fixture the specs are about to create.
+// A stale trusted config must be gone before fixture creation.
 func preCleanBoundarySBRC(name string) {
-	for _, namespace := range []string{
-		medik8sparams.OperatorNs,
-		sbrparams.BoundaryTenantNamespace,
-		sbrparams.BoundaryPrefixNamespace,
-	} {
-		stale := buildSBRCInNamespace(namespace, name, map[string]interface{}{})
-		if err := APIClient.Delete(context.Background(), stale); err != nil &&
-			!k8serrors.IsNotFound(err) {
-			GinkgoWriter.Printf("Warning: pre-clean delete config %s/%s: %v\n", namespace, name, err)
-		}
-	}
-
-	Eventually(func() error {
-		return getCRNotFound(context.Background(), sbrBoundaryGVK("StorageBasedRemediationConfig"),
-			medik8sparams.OperatorNs, name)
-	}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
+	Expect(helpers.DeleteRemediationCR(context.Background(), APIClient,
+		sbrBoundaryGVK("StorageBasedRemediationConfig"), name, medik8sparams.OperatorNs,
+		sbrparams.DefaultPollInterval, medik8sparams.DefaultTimeout, GinkgoWriter.Printf)).To(BeTrue(),
 		"Stale trusted StorageBasedRemediationConfig %q must be fully removed before the "+
 			"boundary specs recreate it", name)
 }

@@ -17,43 +17,24 @@ import (
 	. "github.com/medik8s/system-tests/tests/internal/medik8sinittools"
 	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/medik8s/system-tests/tests/snr-operator/internal/snrparams"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The peer-health boundary specs (RHWA-2455) verify the CVE-2026-133354 fix
-// on the SNR 5.8 stream in the one place the reconciler guard does not reach:
-// the peer-health gRPC server. When an agent loses api-server connectivity it
-// asks its peers whether a SelfNodeRemediation CR names it, and reboots itself
-// when a peer says no. The fix makes the peer skip CRs outside the trusted
-// namespaces, so a tenant-namespace CR must never produce an unhealthy
-// verdict, while an operator-namespace CR still must.
-//
-// Both specs isolate one worker's agent from the api-server only, leaving the
-// peer channel open, and pin minPeersForRemediation to 1 so a single peer
-// verdict decides. The pair is the counterfactual: the trusted CR reboots the
-// isolated node through the peer channel, proving the channel works and the
-// verdict can be unhealthy; the foreign CR leaves the node alone, proving the
-// peer answered -- an unanswered consult self-fences the node after
-// maxTimeForNoPeersResponse (30s), so surviving the observation window is
-// itself proof that a peer responded with the healthy verdict.
-//
-// The destructive trusted remediation cycle through the normal reconcile path
-// stays covered by worker_remediation.go and master_remediation.go; the
-// reconciler-side foreign rejection stays covered by the role_admission suite
-// (RHWA-2453).
-
+// Both halves use the same agent during one API-only fault. Survival alone
+// cannot establish a healthy peer response. The trusted control must start a
+// reboot before the fault expires, not later through normal reconciliation.
 var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 	Serial,
 	Ordered,
-	ContinueOnFailure,
 	Label(labels.OperatorSNR, snrparams.Label,
 		labels.DisruptionDestructive, labels.FrequencyNightly), func() {
 		var (
-			ctx              context.Context
-			rebootNodeName   string
-			healthyNodeName  string
-			routeTool        string
-			originalMinPeers int64
-			originalFound    bool
+			ctx       context.Context
+			nodeName  string
+			routeTool string
 		)
 
 		BeforeAll(func() {
@@ -65,202 +46,113 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 				APIClient, snrparams.OperatorDeploymentName, medik8sparams.OperatorNs)
 			Expect(err).ToNot(HaveOccurred(), "Failed to get SNR deployment")
 			Expect(snrDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
-				"SNR deployment is not Ready")
+				"SNR deployment must be Ready")
 
 			By("Verifying the cluster has enough Ready worker nodes")
 
 			readyWorkerCount, countErr := helpers.CountReadyWorkerNodes(ctx, APIClient)
 			Expect(countErr).ToNot(HaveOccurred(), "Failed to count Ready worker nodes")
 			if readyWorkerCount < snrparams.MinWorkersForPeerCheck {
-				Skip(fmt.Sprintf(
-					"the peer-health boundary specs need at least %d Ready worker nodes, found %d",
+				Skip(fmt.Sprintf("peer-health boundary spec needs at least %d Ready workers, found %d",
 					snrparams.MinWorkersForPeerCheck, readyWorkerCount))
 			}
 
-			By("Selecting the two worker nodes under test")
+			By("Selecting the worker node for both peer-health checks")
 
-			rebootNode, selectErr := helpers.SelectWorkerNode(ctx, APIClient)
-			Expect(selectErr).ToNot(HaveOccurred(), "Failed to select the worker node to reboot")
-			rebootNodeName = rebootNode.Name
-			healthyNode, healthyErr := helpers.SelectWorkerNode(ctx, APIClient, rebootNodeName)
-			Expect(healthyErr).ToNot(HaveOccurred(),
-				"Failed to select a second worker node distinct from %q", rebootNodeName)
-			healthyNodeName = healthyNode.Name
-			Expect(healthyNodeName).ToNot(Equal(rebootNodeName),
-				"The two specs must isolate different nodes")
-			GinkgoWriter.Printf(
-				"Nodes under test: %s (must reboot on a trusted CR), %s (must not reboot on a "+
-					"foreign CR); minPeersForRemediation pinned to %d\n",
-				rebootNodeName, healthyNodeName, snrparams.BoundaryPeerHealthMinPeers)
+			targetNode, selectErr := helpers.SelectWorkerNode(ctx, APIClient)
+			Expect(selectErr).ToNot(HaveOccurred(), "Failed to select the worker node")
+			nodeName = targetNode.Name
 
 			By("Verifying the SNR agent DaemonSet pods are Running")
 
-			Eventually(
-				verifyDSPodsRunning, snrparams.DSPodRestartTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
-				"SNR DaemonSet pods must be Running before the peer-health boundary specs start")
+			Eventually(verifyDSPodsRunning, snrparams.DSPodRestartTimeout,
+				snrparams.DefaultPollInterval).Should(Succeed())
 
 			By("Resolving how to manipulate routes inside the agent container")
 
-			routeTool = resolveRouteTool(agentPodNameOnNode(rebootNodeName))
+			routeTool = resolveRouteTool(agentPodNameOnNode(nodeName))
 
-			By("Pinning minPeersForRemediation to one peer verdict for both specs")
+			By("Checking the configured SNR timers fit the observation and isolation windows")
 
-			originalMinPeers, originalFound = readSNRCMinPeers()
-			GinkgoWriter.Printf("minPeersForRemediation: original %d (set=%t)\n",
-				originalMinPeers, originalFound)
-			setSNRCMinPeers(snrparams.BoundaryPeerHealthMinPeers)
+			checkBoundaryPeerTimers(ctx)
 
+			By("Pinning minPeersForRemediation to one peer verdict for both halves")
+
+			originalMinPeers, originalFound := readSNRCMinPeers()
 			DeferCleanup(func() {
 				By("DeferCleanup: restoring the original minPeersForRemediation")
 
 				restoreSNRCMinPeers(originalMinPeers, originalFound)
 			})
+			setSNRCMinPeers(snrparams.BoundaryPeerHealthMinPeers)
 
 			By("Letting every agent re-discover its peers after the rollout")
 
-			Consistently(
-				verifyDSPodsRunning, snrparams.PeerListSettleTimeout,
-				snrparams.DefaultPollInterval).Should(Succeed(),
-				"SNR DaemonSet pods must stay Running while every agent refreshes its peer list")
+			Consistently(verifyDSPodsRunning, snrparams.PeerListSettleTimeout,
+				snrparams.DefaultPollInterval).Should(Succeed())
 
 			By("Asserting the agent container carries the pinned MIN_PEERS_FOR_REMEDIATION")
 
-			podName := agentPodNameOnNode(rebootNodeName)
-			Expect(agentMinPeersEnv(podName)).
-				To(Equal(fmt.Sprintf("%d", snrparams.BoundaryPeerHealthMinPeers)),
-					"Agent pod %q must carry %s=%d rendered from the SNRC",
-					podName, snrparams.MinPeersEnvVarName, snrparams.BoundaryPeerHealthMinPeers)
+			Expect(agentMinPeersEnv(agentPodNameOnNode(nodeName))).
+				To(Equal(fmt.Sprintf("%d", snrparams.BoundaryPeerHealthMinPeers)))
 
 			By("Pre-cleaning stale boundary CRs and the tenant namespace")
 
 			Expect(helpers.DeleteNamespaceAndWait(ctx, APIClient, snrparams.BoundaryTenantNamespace,
-				medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval)).To(Succeed(),
-				"Stale namespace %q must be fully removed before the peer-health specs recreate it",
-				snrparams.BoundaryTenantNamespace)
-			Expect(helpers.EnsureLabeledNamespace(ctx, APIClient,
-				snrparams.BoundaryTenantNamespace)).To(Succeed(),
-				"Failed to create boundary namespace %q", snrparams.BoundaryTenantNamespace)
-
-			for _, namespace := range []string{
-				medik8sparams.OperatorNs,
-				snrparams.BoundaryTenantNamespace,
-			} {
-				helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, rebootNodeName, namespace,
-					snrparams.DefaultPollInterval, snrparams.RemediationCRDeletionTimeout,
-					GinkgoWriter.Printf)
-				helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, healthyNodeName, namespace,
-					snrparams.DefaultPollInterval, snrparams.RemediationCRDeletionTimeout,
-					GinkgoWriter.Printf)
-			}
-
+				medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval)).To(Succeed())
 			DeferCleanup(func() {
 				By("DeferCleanup: removing the boundary CRs and the tenant namespace")
 
-				for _, node := range []string{rebootNodeName, healthyNodeName} {
-					for _, namespace := range []string{
-						medik8sparams.OperatorNs,
-						snrparams.BoundaryTenantNamespace,
-					} {
-						helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, node, namespace,
+				for _, namespace := range []string{medik8sparams.OperatorNs, snrparams.BoundaryTenantNamespace} {
+					helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, nodeName, namespace,
+						snrparams.DefaultPollInterval, snrparams.RemediationCRDeletionTimeout,
+						GinkgoWriter.Printf)
+				}
+				if err := helpers.DeleteNamespaceAndWait(ctx, APIClient, snrparams.BoundaryTenantNamespace,
+					medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval); err != nil {
+					GinkgoWriter.Printf("Warning: failed to remove boundary namespace: %v\n", err)
+				}
+			})
+			Expect(helpers.EnsureLabeledNamespace(ctx, APIClient, snrparams.BoundaryTenantNamespace)).To(Succeed())
+			Expect(helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, nodeName, medik8sparams.OperatorNs,
+				snrparams.DefaultPollInterval, snrparams.RemediationCRDeletionTimeout,
+				GinkgoWriter.Printf)).To(BeTrue(), "Stale trusted boundary CR must be gone before isolation")
+		})
+
+		It("Verify a peer skips a tenant SelfNodeRemediation but honors a trusted copy on the same isolated node",
+			reportxml.ID("2455"),
+			Label(
+				labels.OperatorSNR,
+				labels.TierResiliency,
+				labels.DisruptionDestructive,
+				labels.PlatformAny,
+				labels.ComponentRemediation,
+				labels.FrequencyNightly,
+				labels.StabilityCandidate,
+			), func() {
+				agent := prepareAPIOnlyIsolatedAgent(ctx, nodeName, routeTool)
+
+				By("Recording the node creation timestamp before fault injection")
+
+				baseline := &corev1.Node{}
+				Expect(APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, baseline)).To(Succeed())
+				creationTimestamp := baseline.CreationTimestamp
+				DeferCleanup(func() {
+					By("DeferCleanup: removing both CRs, blackhole routes, and waiting for node and agent recovery")
+
+					for _, namespace := range []string{medik8sparams.OperatorNs, snrparams.BoundaryTenantNamespace} {
+						helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, nodeName, namespace,
 							snrparams.DefaultPollInterval, snrparams.RemediationCRDeletionTimeout,
 							GinkgoWriter.Printf)
 					}
-				}
-
-				if err := helpers.DeleteNamespaceAndWait(ctx, APIClient,
-					snrparams.BoundaryTenantNamespace,
-					medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval); err != nil {
-					GinkgoWriter.Printf("Warning: failed to remove namespace %q: %v\n",
-						snrparams.BoundaryTenantNamespace, err)
-				}
-			})
-		})
-
-		It("Verify a peer reports unhealthy for a trusted-namespace SelfNodeRemediation and the "+
-			"isolated agent reboots its node",
-			reportxml.ID("2455"),
-			Label(
-				labels.OperatorSNR,
-				labels.TierResiliency,
-				labels.DisruptionDestructive,
-				labels.PlatformAny,
-				labels.ComponentRemediation,
-				labels.FrequencyNightly,
-				labels.StabilityCandidate,
-			), func() {
-				agent := prepareAPIOnlyIsolatedAgent(ctx, rebootNodeName, routeTool)
-
-				DeferCleanup(func() {
-					By("DeferCleanup: removing the trusted CR, blackhole routes, and waiting for recovery")
-
-					helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, rebootNodeName,
-						medik8sparams.OperatorNs, snrparams.DefaultPollInterval,
-						snrparams.RemediationCRDeletionTimeout, GinkgoWriter.Printf)
 					removeBlackholeRoutes(agent)
-					Expect(helpers.WaitForNodeReady(ctx, APIClient, rebootNodeName,
+					Expect(helpers.WaitForNodeReady(ctx, APIClient, nodeName,
 						snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout,
-						GinkgoWriter.Printf)).To(Succeed(),
-						"Node %q must return Ready after the peer-confirmed self-fence reboot",
-						rebootNodeName)
-					Eventually(
-						verifyDSPodsRunning, snrparams.DSPodRestartTimeout,
-						snrparams.DefaultPollInterval).Should(Succeed(),
-						"SNR DaemonSet pods must be Running again after the reboot")
+						GinkgoWriter.Printf)).To(Succeed(), "The target node must recover before config restoration")
+					Eventually(verifyDSPodsRunning, snrparams.DSPodRestartTimeout,
+						snrparams.DefaultPollInterval).Should(Succeed())
+					Expect(verifyNoBlackholeRoutes(agent)).To(Succeed())
 				})
-
-				By("Isolating the agent from the api-server while every peer stays reachable")
-
-				isolationDone := isolateAgentInBackground(agent, snrparams.IsolationRebootHoldDuration)
-
-				By("Waiting for the blackhole routes to be applied inside the agent pod")
-
-				Eventually(func() error {
-					return verifyBlackholeRoutesApplied(agent)
-				}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
-					"The agent on node %q must really lose the api-server before the trusted CR "+
-						"is created; without the fault the reboot below proves nothing about the "+
-						"peer channel", rebootNodeName)
-
-				By("Creating the trusted SelfNodeRemediation naming the isolated node")
-
-				trustedSNR := buildBoundarySNRCR(medik8sparams.OperatorNs, rebootNodeName)
-				Expect(APIClient.Create(ctx, trustedSNR)).To(Succeed(),
-					"Trusted SelfNodeRemediation must be admitted")
-
-				By("Asserting the node reboots: the peer channel delivered the unhealthy verdict")
-
-				Expect(helpers.WaitForNodeReboot(ctx, APIClient, rebootNodeName, agent.bootID,
-					snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout,
-					GinkgoWriter.Printf)).To(Succeed(),
-					"Node %q must reboot: its api-server is unreachable, so the agent can only "+
-						"learn about the trusted SelfNodeRemediation from a peer, and the peer "+
-						"must report it unhealthy", rebootNodeName)
-
-				// The reboot kills the exec mid-window; its outcome is reported
-				// but not asserted on -- the boot ID change above is the verdict.
-				select {
-				case isolationErr := <-isolationDone:
-					GinkgoWriter.Printf(
-						"isolation exec ended (%v), expected when the node reboots\n", isolationErr)
-				case <-time.After(snrparams.IsolationExecTimeout):
-					GinkgoWriter.Printf("isolation exec still running after the reboot; ignoring\n")
-				}
-			})
-
-		It("Verify a peer skips a tenant-namespace SelfNodeRemediation and the isolated agent "+
-			"leaves its node alone",
-			reportxml.ID("2455"),
-			Label(
-				labels.OperatorSNR,
-				labels.TierResiliency,
-				labels.DisruptionDestructive,
-				labels.PlatformAny,
-				labels.ComponentRemediation,
-				labels.FrequencyNightly,
-				labels.StabilityCandidate,
-			), func() {
-				agent := prepareAPIOnlyIsolatedAgent(ctx, healthyNodeName, routeTool)
-
 				DeferCleanup(func() {
 					By("DeferCleanup: dumping the peer agents' untrusted-namespace handling as evidence")
 
@@ -268,157 +160,201 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 						snrparams.BoundaryLogWindow); err != nil {
 						GinkgoWriter.Printf("peer skip-line lookup (evidence only): %v\n", err)
 					} else {
-						GinkgoWriter.Printf(
-							"peer skip-line found in the agent logs (evidence only): %q\n",
+						GinkgoWriter.Printf("peer skip-line found (evidence only): %q\n",
 							snrparams.SNRUntrustedNamespaceLogMsg)
 					}
-
-					By("DeferCleanup: removing the foreign CR and any leftover blackhole routes")
-
-					helpers.DeleteRemediationCR(ctx, APIClient, snrGVK, healthyNodeName,
-						snrparams.BoundaryTenantNamespace, snrparams.DefaultPollInterval,
-						snrparams.RemediationCRDeletionTimeout, GinkgoWriter.Printf)
-					removeBlackholeRoutes(agent)
-
-					Eventually(func() error {
-						return verifyNoBlackholeRoutes(agent)
-					}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
-						"Agent pod %q must have no blackhole route left to the api-server",
-						agent.podName)
 				})
 
 				By("Creating the foreign SelfNodeRemediation naming the node under test")
 
-				foreignSNR := buildBoundarySNRCR(snrparams.BoundaryTenantNamespace, healthyNodeName)
-				Expect(APIClient.Create(ctx, foreignSNR)).To(Succeed(),
-					"Tenant SelfNodeRemediation must be admitted: the reduced fix guards at "+
-						"reconcile time, not at admission")
+				foreignSNR := buildBoundarySNRCR(snrparams.BoundaryTenantNamespace, nodeName)
+				Expect(APIClient.Create(ctx, foreignSNR)).To(Succeed())
 
 				By("Isolating the agent from the api-server while every peer stays reachable")
 
-				// Gated, unlike the previous spec: this one asserts that nothing
-				// happened, and nothing happens just as convincingly when the
-				// fault was never applied. The exec runs to completion here
-				// because the node is expected to survive.
-				Expect(isolateAgent(agent, snrparams.IsolationHoldDuration)).To(Succeed(),
-					"The agent on node %q must really lose the api-server for the whole "+
-						"observation window; without the fault the no-reboot assertion below "+
-						"proves nothing", healthyNodeName)
+				isolationDeadline := time.Now().Add(snrparams.IsolationRebootHoldDuration)
+				isolationDone := isolateAgentInBackground(agent, snrparams.IsolationRebootHoldDuration)
 
-				By("Asserting the node under test did not reboot and stays Ready")
+				By("Waiting for the blackhole routes to be applied inside the agent pod")
 
-				// An agent whose peers never answer self-fences after
-				// maxTimeForNoPeersResponse (30s), so a node that survives the
-				// whole window proved that a peer answered -- with the healthy
-				// verdict, because the only SelfNodeRemediation naming it lives
-				// outside the trusted namespaces. A regressed peer that honors
-				// the foreign CR reports unhealthy and the node reboots here.
+				Eventually(func() error {
+					return verifyBlackholeRoutesApplied(agent)
+				}, snrparams.IsolationHoldDuration, snrparams.DefaultPollInterval).Should(Succeed())
+
+				By("Checking the foreign target keeps its boot ID, Ready state, " +
+					"and creation timestamp during verified isolation")
+
 				Consistently(func() error {
-					return verifyNodeNotRebooted(ctx, healthyNodeName, agent.bootID)
-				}, snrparams.RebootSettleWindow, snrparams.DefaultPollInterval).Should(Succeed(),
-					"Node %q must not reboot: the peer-health server must skip the "+
-						"tenant-namespace SelfNodeRemediation %s/%s",
-					healthyNodeName, snrparams.BoundaryTenantNamespace, healthyNodeName)
+					if err := verifyBlackholeRoutesApplied(agent); err != nil {
+						return err
+					}
+					if err := verifyNodeNotRebooted(ctx, nodeName, agent.bootID); err != nil {
+						return err
+					}
+					current := &corev1.Node{}
+					if err := APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, current); err != nil {
+						return err
+					}
+					if !current.CreationTimestamp.Equal(&creationTimestamp) {
+						return fmt.Errorf("node %s creation timestamp changed", nodeName)
+					}
+
+					return nil
+				}, snrparams.IsolationHoldDuration+snrparams.RebootSettleWindow,
+					snrparams.DefaultPollInterval).Should(Succeed())
 
 				By("Verifying the foreign CR was never processed")
 
-				Expect(assertSNRIgnored(ctx, snrparams.BoundaryTenantNamespace,
-					healthyNodeName)).To(Succeed(),
-					"Tenant-namespace SelfNodeRemediation %s/%s must stay completely inert",
-					snrparams.BoundaryTenantNamespace, healthyNodeName)
+				Expect(helpers.CheckCRIgnored(ctx, APIClient, EventsClient, snrGVK,
+					snrparams.BoundaryTenantNamespace, nodeName)).To(Succeed())
+
+				By("Creating the trusted SelfNodeRemediation while the same isolation still applies")
+
+				Expect(verifyBlackholeRoutesApplied(agent)).To(Succeed())
+				trustedSNR := buildBoundarySNRCR(medik8sparams.OperatorNs, nodeName)
+				Expect(APIClient.Create(ctx, trustedSNR)).To(Succeed())
+
+				By("Requiring reboot initiation before the verified isolation expires")
+
+				remaining := time.Until(isolationDeadline) - snrparams.DefaultPollInterval
+				Expect(remaining).To(BeNumerically(">", 0), "Isolation must still apply for the trusted control")
+				isolationCompleted := false
+				// The route script removes routes only at its deadline. A reboot can
+				// interrupt exec, but normal completion must never satisfy this check.
+				Eventually(func() error {
+					if !time.Now().Before(isolationDeadline) {
+						return fmt.Errorf("API isolation expired before reboot initiation")
+					}
+					select {
+					case isolationErr := <-isolationDone:
+						isolationCompleted = isolationErr == nil
+					default:
+					}
+					if isolationCompleted {
+						return fmt.Errorf("isolation script completed before reboot initiation")
+					}
+					current := &corev1.Node{}
+					if err := APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, current); err != nil {
+						return err
+					}
+					if !current.CreationTimestamp.Equal(&creationTimestamp) {
+						return fmt.Errorf("node %s was replaced instead of rebooted", nodeName)
+					}
+					if current.Status.NodeInfo.BootID == agent.bootID && helpers.IsNodeReady(current) {
+						return fmt.Errorf("node %s has not started its reboot during isolation", nodeName)
+					}
+					if !time.Now().Before(isolationDeadline) {
+						return fmt.Errorf("reboot initiation was not observed before isolation expired")
+					}
+
+					return nil
+				}, remaining, snrparams.DefaultPollInterval).Should(Succeed())
+
+				By("Waiting for the same node to report a new boot ID after reboot initiation")
+
+				Expect(helpers.WaitForNodeReboot(ctx, APIClient, nodeName, agent.bootID,
+					snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout,
+					GinkgoWriter.Printf)).To(Succeed())
+				current := &corev1.Node{}
+				Expect(APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, current)).To(Succeed())
+				Expect(current.CreationTimestamp.Equal(&creationTimestamp)).To(BeTrue(),
+					"The same node must return after the reboot")
 			})
 	})
 
-// prepareAPIOnlyIsolatedAgent collects the handle on the agent pod running on
-// nodeName and the addresses whose blackholing cuts that agent off from the
-// api-server alone. Peer addresses are deliberately left out: the peer channel
-// is the behaviour under test.
+func checkBoundaryPeerTimers(ctx context.Context) {
+	snrc := snrcForPatch()
+	Expect(APIClient.Get(ctx, client.ObjectKeyFromObject(snrc), snrc)).To(Succeed())
+	timers := map[string]time.Duration{}
+	for _, field := range []string{
+		"apiCheckInterval", "apiServerTimeout", "peerDialTimeout", "peerRequestTimeout",
+		"peerApiServerTimeout", "maxTimeForNoPeersResponse",
+	} {
+		value, found, err := unstructured.NestedString(snrc.Object, "spec", field)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(found).To(BeTrue(), "SNRC must expose configured timer %s", field)
+		duration, parseErr := time.ParseDuration(value)
+		Expect(parseErr).ToNot(HaveOccurred(), "SNRC timer %s must be a duration", field)
+		Expect(duration).To(BeNumerically(">", 0), "SNRC timer %s must be positive", field)
+		timers[field] = duration
+	}
+	threshold, found, err := unstructured.NestedInt64(snrc.Object, "spec", "maxApiErrorThreshold")
+	Expect(err).ToNot(HaveOccurred())
+	Expect(found).To(BeTrue(), "SNRC must expose maxApiErrorThreshold")
+	Expect(threshold).To(BeNumerically(">", 0))
+	consultationBound := time.Duration(threshold)*(timers["apiCheckInterval"]+timers["apiServerTimeout"]) +
+		timers["peerDialTimeout"] + timers["peerRequestTimeout"] + timers["peerApiServerTimeout"]
+	observation := snrparams.IsolationHoldDuration + snrparams.RebootSettleWindow
+	Expect(consultationBound+timers["maxTimeForNoPeersResponse"]).To(BeNumerically("<", observation),
+		"Configured API checks and no-response interval must fit the foreign observation")
+	Expect(consultationBound).To(BeNumerically("<", snrparams.IsolationRebootHoldDuration-observation),
+		"Configured peer consultation must fit the remaining trusted-control isolation")
+}
+
 func prepareAPIOnlyIsolatedAgent(ctx context.Context, nodeName, resolvedRouteTool string) isolatedAgent {
-	By(fmt.Sprintf("Resolving the api-server addresses to blackhole for node %q", nodeName))
+	By("Resolving the api-server addresses to blackhole for the target node")
 
 	apiIPs := apiServerClusterIPs()
-	Expect(apiIPs).ToNot(BeEmpty(),
-		"Service default/kubernetes must report at least one cluster IP to blackhole")
+	Expect(apiIPs).ToNot(BeEmpty(), "The Kubernetes Service must report an address to isolate")
 
 	By("Recording the boot ID of the node under test")
 
 	bootID, bootErr := helpers.GetNodeBootIDFromAPI(ctx, APIClient, nodeName)
-	Expect(bootErr).ToNot(HaveOccurred(),
-		"Must read the boot ID of node %q before the fault injection", nodeName)
+	Expect(bootErr).ToNot(HaveOccurred(), "Must read the target node boot ID")
 
 	return isolatedAgent{
-		podName:      agentPodNameOnNode(nodeName),
-		routeTool:    resolvedRouteTool,
-		blackholeIPs: apiIPs,
-		bootID:       bootID,
+		podName: agentPodNameOnNode(nodeName), routeTool: resolvedRouteTool,
+		blackholeIPs: apiIPs, bootID: bootID,
 	}
 }
 
-// isolateAgentInBackground applies the blackhole routes inside the agent pod
-// without blocking the spec, so the spec can act -- create the trusted CR --
-// while the isolation holds. The returned channel yields the exec's outcome
-// when it ends: the reboot that ends it early is the expected success shape
-// for the trusted-CR spec. The pod is pulled in the calling goroutine because
-// the builder's Expect calls must stay on the spec goroutine.
+// Pull the pod before the goroutine because builder assertions must run on the spec goroutine.
 func isolateAgentInBackground(agent isolatedAgent, hold time.Duration) <-chan error {
 	agentPod, pullErr := pod.Pull(APIClient, agent.podName, medik8sparams.OperatorNs)
-	Expect(pullErr).ToNot(HaveOccurred(), "Failed to pull agent pod %q", agent.podName)
-
+	Expect(pullErr).ToNot(HaveOccurred(), "Failed to get agent pod %q", agent.podName)
 	var script strings.Builder
 	fmt.Fprint(&script, "rc=0; ")
 	for _, blockIP := range agent.blackholeIPs {
-		fmt.Fprintf(&script, "%s route replace blackhole %s || rc=1; ", agent.routeTool, blockIP)
+		fmt.Fprintf(&script, "%s %s route replace blackhole %s || rc=1; ",
+			agent.routeTool, ipFamilyFlag(blockIP), blockIP)
 	}
 	fmt.Fprintf(&script, "sleep %d; ", int(hold.Seconds()))
 	for _, blockIP := range agent.blackholeIPs {
-		fmt.Fprintf(&script, "%s route delete blackhole %s; ", agent.routeTool, blockIP)
+		fmt.Fprintf(&script, "%s %s route delete blackhole %s; ",
+			agent.routeTool, ipFamilyFlag(blockIP), blockIP)
 	}
 	fmt.Fprint(&script, "exit $rc")
 	done := make(chan error, 1)
-	GinkgoWriter.Printf("Blackholing %v inside agent pod %s in the background for %s\n",
-		agent.blackholeIPs, agent.podName, hold)
-
 	go func() {
 		output, execErr := agentPod.ExecCommandWithTimeout(
-			[]string{"sh", "-c", script.String()},
-			snrparams.IsolationExecTimeout,
-			snrparams.ManagerContainerName,
-		)
+			[]string{"sh", "-c", script.String()}, snrparams.IsolationExecTimeout,
+			snrparams.ManagerContainerName)
 		if execErr != nil {
-			done <- fmt.Errorf("isolation exec ended early: %w (output: %q)",
-				execErr, strings.TrimSpace(output.String()))
+			done <- fmt.Errorf("isolation exec ended: %w (output: %q)", execErr, strings.TrimSpace(output.String()))
 
 			return
 		}
-
 		done <- nil
 	}()
 
 	return done
 }
 
-// verifyBlackholeRoutesApplied returns nil once every address the isolation is
-// supposed to cut off has a blackhole route inside the agent pod.
 func verifyBlackholeRoutesApplied(agent isolatedAgent) error {
 	agentPod, pullErr := pod.Pull(APIClient, agent.podName, medik8sparams.OperatorNs)
 	if pullErr != nil {
-		return fmt.Errorf("failed to pull agent pod %q: %w", agent.podName, pullErr)
+		return pullErr
 	}
-
-	output, execErr := agentPod.ExecCommandWithTimeout(
-		[]string{"sh", "-c", agent.routeTool + " -4 route show"},
-		medik8sparams.DefaultTimeout,
-		snrparams.ManagerContainerName,
-	)
-	if execErr != nil {
-		return fmt.Errorf("failed to read routes inside agent pod %q: %w", agent.podName, execErr)
-	}
-
-	routes := output.String()
 	for _, blockIP := range agent.blackholeIPs {
-		if !strings.Contains(routes, "blackhole "+blockIP) {
-			return fmt.Errorf("agent pod %q has no blackhole route for %q yet",
-				agent.podName, blockIP)
+		output, execErr := agentPod.ExecCommandWithTimeout(
+			[]string{"sh", "-c", fmt.Sprintf("%s %s route show %s",
+				agent.routeTool, ipFamilyFlag(blockIP), blockIP)},
+			snrparams.DefaultPollInterval, snrparams.ManagerContainerName)
+		if execErr != nil {
+			return fmt.Errorf("read route for %s: %w", blockIP, execErr)
+		}
+		if !strings.Contains(output.String(), "blackhole "+blockIP) {
+			return fmt.Errorf("agent pod %s has no blackhole route for %s", agent.podName, blockIP)
 		}
 	}
 

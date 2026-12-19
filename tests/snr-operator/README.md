@@ -402,14 +402,15 @@ Verifies the CVE-2026-133354 controller-side guard on both SNR readers of
 `SelfNodeRemediation`. A trusted CR naming a synthetic node is processed by
 the manager to its `RemediationSkippedNodeNotFound` terminal state while the
 identical tenant CR keeps no phase, conditions, finalizer or events. The
-peer-health pair then isolates one worker's agent from the api-server only
+merged peer-health spec isolates one worker's agent from the api-server only
 (blackhole routes to the api-server ClusterIPs, peers left reachable,
-`minPeersForRemediation` pinned to 1): with a trusted CR naming the node the
-peer reports unhealthy and the agent reboots it; with only a tenant CR
-naming it the peer skips it and the node keeps its boot ID, Ready state and
-creation timestamp through the window — surviving is itself proof a peer
-answered, because an unanswered consult self-fences after
-`maxTimeForNoPeersResponse` (30s). The foreign rejection breadth lives in
+`minPeersForRemediation` pinned to 1). It checks configured timers before the fault.
+The foreign half must preserve the node's boot ID, Ready state, and creation timestamp during three minutes of verified isolation.
+The spec then creates the trusted copy for the same node while the same fault still applies.
+Reboot initiation must precede the fault deadline.
+Survival alone does not prove a peer response.
+Shared cleanup covers recovery after either half.
+The foreign rejection breadth lives in
 the role_admission suite (RHWA-2453).
 
 - **Operators**: SNR fixed build (5.8 stream)
@@ -418,4 +419,4 @@ the role_admission suite (RHWA-2453).
 - **Environment**: Connected or disconnected
 - **Labels**: `tier:smoke` (manager gate) / `tier:resiliency` (peer-health pair, `disruption:destructive` — route injection and one reboot), `platform:any`, `component:remediation`, `frequency:presubmit|nightly`, `stability:candidate`
 - **Standalone**: `ginkgo --label-filter="operator:snr && stability:candidate" ./tests/snr-operator/...`
-- **Pass criteria**: Trusted CR reaches `RemediationSkippedNodeNotFound` with the `RemediationCannotStart` event; tenant CR stays inert; the isolated node with a trusted CR reboots (boot ID changes) and returns Ready; the isolated node with only a tenant CR keeps its boot ID, Ready state and creation timestamp; foreign CR inert throughout; blackhole routes and the `minPeersForRemediation` patch restored. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).
+- **Pass criteria**: The manager control reaches `RemediationSkippedNodeNotFound` with the `RemediationCannotStart` event, while its tenant copy stays untouched. The peer spec checks the same node before and after trusted creation under one fault. The foreign half preserves boot ID, Ready state, and creation timestamp. A CR check after that observation finds no processing state. The trusted half starts a reboot before isolation ends and later reports a new boot ID. Cleanup checks node and agent recovery before restoring `minPeersForRemediation`. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

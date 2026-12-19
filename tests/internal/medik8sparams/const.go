@@ -29,10 +29,6 @@ const (
 	// specs watch a tenant-namespace CR to prove the operator performs no
 	// privileged action on it.
 	BoundaryObservationTimeout = 2 * time.Minute
-	// BoundaryProcessingTimeout is how long the trusted-namespace boundary
-	// specs wait for a trusted CR's processing signals (conditions, events,
-	// finalizers).
-	BoundaryProcessingTimeout = 5 * time.Minute
 )
 
 // WorkloadImage is the container image used for test workload pods. Set

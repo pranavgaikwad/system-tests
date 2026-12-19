@@ -766,8 +766,8 @@ detect-only `StorageBasedRemediationConfig` in `openshift-workload-availability`
 is fully processed (agent ServiceAccount, both agent ClusterRoleBindings,
 DaemonSet ready, cleanup finalizer) while the identical config in a
 tenant namespace mints nothing. With those agents deployed, a
-`StorageBasedRemediation` naming a real worker cordons it when trusted
-(operator namespace or `openshift-workload-availability*` prefix), and stays
+`StorageBasedRemediation` naming a real worker cordons it in the
+`openshift-workload-availability-sbr-boundary` namespace, and stays
 completely inert when tenant-created: no finalizer, no conditions, no events,
 no cordon, no out-of-service taint, no reboot. Detect-only keeps the trusted
 cycle at the cordon step; the full destructive remediation stays covered by
@@ -775,9 +775,9 @@ test 88737/88879. The foreign remediation-kind rejection breadth across all
 four operators lives in the role_admission suite (RHWA-2453).
 
 - **Operators**: SBR fixed build (5.8 stream)
-- **Cluster**: ≥2 schedulable workers without SBR controller pods (the agent on the target node skips its own node's CR)
+- **Cluster**: The remediation spec needs a schedulable worker with an agent and agents on at least two nodes. Controller placement does not exclude agents. The config spec has no worker requirement.
 - **Storage**: ReadWriteMany (CephFS auto-discovered, or `SBR_STORAGE_CLASS`)
 - **Environment**: Connected or disconnected
-- **Labels**: `tier:smoke` (config spec) / `tier:acceptance` (remediation specs, `disruption:destructive` — cordon), `platform:any`, `frequency:presubmit|nightly`, `stability:candidate`
+- **Labels**: `tier:smoke` (config spec) / `tier:acceptance` (merged remediation spec, `disruption:destructive` for cordon), `platform:any`, `frequency:presubmit|nightly`, `stability:candidate`
 - **Standalone**: `ginkgo --label-filter="operator:sbr && stability:candidate" ./tests/sbr-operator/...`
-- **Pass criteria**: Trusted config carries `sbr-operator.medik8s.io/cleanup` and mints `sbr-agent` ServiceAccount plus both ClusterRoleBindings; tenant config and namespace stay artifact-free for the 2-minute window; trusted remediation gains `medik8s.io/sbr-remediation-finalizer` and cordons the target, tenant CR gains nothing and the node stays untouched; both trusted cycles release their finalizer and uncordon; boot IDs never change. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).
+- **Pass criteria**: The trusted config has its cleanup finalizer, `sbr-agent` account, and both ClusterRoleBindings. The tenant config creates none of its seven generated resources during two minutes. In one paired remediation spec, the tenant request leaves its target unchanged. The prefix-trusted copy gains its finalizer and cordons the same target. Normal deletion releases the finalizer and restores schedulability. The boot ID stays unchanged. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

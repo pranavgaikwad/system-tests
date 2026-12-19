@@ -24,8 +24,8 @@ import (
 // The trusted-namespace boundary spec (RHWA-2455) verifies the CVE-2026-133354
 // fix on the SNR 5.8 stream: a controller-side check ignores
 // SelfNodeRemediation CRs outside the operator namespace and the
-// openshift-workload-availability* prefix, in both the manager role and the
-// agent role. An ignored CR gets no conditions, no phase, and no events, while
+// openshift-workload-availability namespace and its dash-prefixed children,
+// in both manager and agent roles. An ignored CR gets no conditions, no phase, and no events, while
 // an identical trusted CR is actively processed by the manager.
 //
 // The trusted positive control is nondestructive: the CR names a synthetic
@@ -77,14 +77,10 @@ var _ = Describe("SNR Trusted-Namespace Boundary",
 
 			By("Pre-cleaning stale boundary CRs from previous runs")
 
-			for _, namespace := range []string{
-				medik8sparams.OperatorNs,
-				snrparams.BoundaryTenantNamespace,
-			} {
-				helpers.DeleteRemediationCR(ctx, APIClient, snrGVK,
-					snrparams.BoundaryNodeName, namespace, snrparams.DefaultPollInterval,
-					snrparams.RemediationCRDeletionTimeout, GinkgoWriter.Printf)
-			}
+			Expect(helpers.DeleteRemediationCR(ctx, APIClient, snrGVK,
+				snrparams.BoundaryNodeName, medik8sparams.OperatorNs, snrparams.DefaultPollInterval,
+				snrparams.RemediationCRDeletionTimeout, GinkgoWriter.Printf)).To(BeTrue(),
+				"Stale trusted boundary CR must be gone")
 
 			DeferCleanup(func() {
 				By("DeferCleanup: removing the boundary CRs and the tenant namespace")
@@ -142,8 +138,8 @@ var _ = Describe("SNR Trusted-Namespace Boundary",
 					"may appear")
 
 				Consistently(func() error {
-					return assertSNRIgnored(ctx, snrparams.BoundaryTenantNamespace,
-						snrparams.BoundaryNodeName)
+					return helpers.CheckCRIgnored(ctx, APIClient, EventsClient, snrGVK,
+						snrparams.BoundaryTenantNamespace, snrparams.BoundaryNodeName)
 				}, medik8sparams.BoundaryObservationTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 					"Tenant-namespace SelfNodeRemediation %s/%s must stay completely inert: the "+
 						"identical CR in %q is actively processed, so only the namespace differs",
@@ -153,10 +149,9 @@ var _ = Describe("SNR Trusted-Namespace Boundary",
 				By("Deleting both CRs and verifying neither is held by a finalizer")
 
 				for _, snrCR := range []*unstructured.Unstructured{trustedSNR, foreignSNR} {
-					Expect(APIClient.Delete(ctx, snrCR)).To(Succeed())
-					Eventually(func() error {
-						return snrCRGone(ctx, snrCR)
-					}, snrparams.RemediationCRDeletionTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
+					Expect(helpers.DeleteRemediationCR(ctx, APIClient, snrGVK,
+						snrCR.GetName(), snrCR.GetNamespace(), snrparams.DefaultPollInterval,
+						snrparams.RemediationCRDeletionTimeout, GinkgoWriter.Printf)).To(BeTrue(),
 						"SelfNodeRemediation %s/%s must delete without a held finalizer",
 						snrCR.GetNamespace(), snrCR.GetName())
 				}
@@ -168,16 +163,10 @@ var _ = Describe("SNR Trusted-Namespace Boundary",
 // from buildSNRCRInNamespace (rhwa-system-tests#174) to stay
 // collision-free whichever merges first.
 func buildBoundarySNRCR(namespace, name string) *unstructured.Unstructured {
-	return &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": snrparams.CRDGroup + "/" + snrparams.CRDVersion,
-			"kind":       "SelfNodeRemediation",
-			"metadata": map[string]interface{}{
-				"name":      name,
-				"namespace": namespace,
-			},
-		},
-	}
+	resource := buildSNRCR("SelfNodeRemediation", name, nil)
+	resource.SetNamespace(namespace)
+
+	return resource
 }
 
 // assertSNRProcessed verifies a trusted SNR CR reached its node-not-found
@@ -192,16 +181,16 @@ func assertSNRProcessed(ctx context.Context, namespace, name string) {
 			return err
 		}
 
-		if reason := helpers.CRConditionReason(state, snrparams.SNRConditionProcessing); reason !=
-			snrparams.SNRReasonNodeNotFound {
+		if reason := helpers.CRConditionReason(state, conditionProcessing); reason !=
+			reasonNodeNotFound {
 			return fmt.Errorf("Processing condition reason is %q, want %q", reason,
-				snrparams.SNRReasonNodeNotFound)
+				reasonNodeNotFound)
 		}
 
-		if reason := helpers.CRConditionReason(state, snrparams.SNRConditionSucceeded); reason !=
-			snrparams.SNRReasonNodeNotFound {
+		if reason := helpers.CRConditionReason(state, conditionSucceeded); reason !=
+			reasonNodeNotFound {
 			return fmt.Errorf("Succeeded condition reason is %q, want %q", reason,
-				snrparams.SNRReasonNodeNotFound)
+				reasonNodeNotFound)
 		}
 
 		if err := helpers.WaitForEvents(ctx, EventsClient, helpers.InvolvedObjectRef{
@@ -213,57 +202,7 @@ func assertSNRProcessed(ctx context.Context, namespace, name string) {
 		}
 
 		return nil
-	}, medik8sparams.BoundaryProcessingTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
+	}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 		"SelfNodeRemediation %s/%s must be processed to its node-not-found terminal state",
 		namespace, name)
-}
-
-// assertSNRIgnored verifies an SNR CR the operator must ignore carries none of
-// the signs of processing: no finalizer, no status conditions, no phase, and
-// no events.
-func assertSNRIgnored(ctx context.Context, namespace, name string) error {
-	state, err := helpers.FetchCRProcessingState(ctx, APIClient, EventsClient, snrGVK,
-		namespace, name)
-	if err != nil {
-		return err
-	}
-
-	if len(state.Finalizers) > 0 {
-		return fmt.Errorf("CR %s/%s has finalizers %v but must stay untouched", namespace, name,
-			state.Finalizers)
-	}
-
-	if len(state.Conditions) > 0 {
-		return fmt.Errorf("CR %s/%s has status conditions %v but must stay untouched", namespace,
-			name, state.Conditions)
-	}
-
-	if state.Phase != "" {
-		return fmt.Errorf("CR %s/%s has status phase %q but must stay untouched", namespace, name,
-			state.Phase)
-	}
-
-	if state.EventCount > 0 {
-		return fmt.Errorf("CR %s/%s has %d events but must stay untouched", namespace, name,
-			state.EventCount)
-	}
-
-	return nil
-}
-
-// snrCRGone returns nil once the CR is gone from the API server.
-func snrCRGone(ctx context.Context, cr *unstructured.Unstructured) error {
-	current := cr.DeepCopy()
-	err := APIClient.Get(ctx, client.ObjectKey{
-		Namespace: cr.GetNamespace(), Name: cr.GetName(),
-	}, current)
-	if k8serrors.IsNotFound(err) {
-		return nil
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return fmt.Errorf("CR %s/%s still exists", cr.GetNamespace(), cr.GetName())
 }

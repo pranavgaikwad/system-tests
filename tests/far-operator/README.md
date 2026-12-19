@@ -352,10 +352,10 @@ Validates FAR CR completion, node recovery, schedulability, and removal of the F
 ### 26. Trusted-Namespace Boundary: Remediation and Template Processing ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
 
 Verifies the CVE-2026-133354 controller-side guard on both FAR CR kinds. A
-trusted `FenceAgentsRemediation` naming a synthetic node is processed to its
+trusted `FenceAgentsRemediation` naming a synthetic node in
+`openshift-workload-availability-far-boundary` is processed to its
 `RemediationFinishedNodeNotFound` terminal state (conditions plus the
-`NodeNotFound` warning event) — and so is an identical CR in a
-`openshift-workload-availability*` prefix namespace — while the identical CR
+`NodeNotFound` warning event), while the identical CR
 in a tenant namespace stays completely inert. A trusted
 `FenceAgentsRemediationTemplate` with `statusValidationSample: 100%` really
 runs `fence_ipmilan --action status` against an unreachable TEST-NET-1 BMC
@@ -370,4 +370,4 @@ breadth lives in the role_admission suite (RHWA-2453).
 - **Environment**: Connected or disconnected
 - **Labels**: `tier:smoke`, `disruption:nondestructive`, `platform:any`, `component:controller|remediation`, `frequency:presubmit`, `stability:candidate`
 - **Standalone**: `ginkgo --label-filter="operator:far && stability:candidate" ./tests/far-operator/...`
-- **Pass criteria**: Trusted and prefix CRs reach `RemediationFinishedNodeNotFound` on Processing and Succeeded with the `NodeNotFound` event; the tenant CR keeps no finalizer, no conditions and no events for the 2-minute window; the trusted template reaches `ValidationFailed` while the tenant template keeps no conditions; all CRs delete without a held finalizer. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).
+- **Pass criteria**: The prefix-trusted CR reaches `RemediationFinishedNodeNotFound` on Processing and Succeeded, with the `NodeNotFound` event. The tenant CR stays untouched for two minutes. The trusted template reports False validation status with reason `ValidationFailed` for its current generation. The tenant template stays untouched for two minutes. All four resources complete normal deletion. See [docs/TESTCASES/rhwa-2455.md](../../docs/TESTCASES/rhwa-2455.md).

@@ -685,13 +685,11 @@ const (
 	BoundaryTenantNamespace = "sbr-boundary-tenant"
 
 	// BoundaryPrefixNamespace is the trusted namespace matching the
-	// openshift-workload-availability* prefix where the boundary specs prove prefix trust.
+	// openshift-workload-availability-* pattern where the boundary specs prove prefix trust.
 	BoundaryPrefixNamespace = medik8sparams.TrustedNamespacePrefix + "-sbr-boundary"
 
-	// BoundaryMinWorkers is the minimum Ready worker count the remediation boundary spec
-	// needs: the agent on the target node skips its own node's CR, so a second agent must
-	// exist to process it.
-	BoundaryMinWorkers = 2
+	// BoundaryMinAgentNodes requires a second agent to process the target node's CR.
+	BoundaryMinAgentNodes = 2
 
 	// RuntimeMetricsPort is the controller-runtime metrics port the agent NetworkPolicy allows
 	// ingress to, alongside AgentMetricsPort.

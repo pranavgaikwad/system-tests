@@ -20,10 +20,9 @@
 #     'medik8s.io/sbr-remediation-finalizer'
 #   - the SBR trusted remediation cordons its target: CORDON flips to YES on
 #     the node line, and back to '-' after the CR is deleted
-#   - the boundary namespaces (label test.medik8s.io/boundary-test=true) must
-#     stay empty of the listed artifacts: any sbr-agent ServiceAccount,
-#     DaemonSet, PVC, NetworkPolicy or Job there, or any ClusterRoleBinding
-#     named after one of those namespaces, is the critical finding firing
+#   - the artifact block selects the seven exact names generated for the SBR
+#     boundary config. Standard accounts are excluded. Resource rows indicate
+#     unexpected processing. Read failures are not empty results.
 #   - a rebooting node shows Ready -> Unknown, then the unreachable/not-ready
 #     taints, then the boot ID changes as it comes back (SNR peer-health spec)
 #
@@ -109,11 +108,20 @@ nodes() {
 # finalizers, condition reasons and phase -- exactly the processing signs the
 # specs assert on. An ignored CR keeps every one of them empty.
 crs() {
-	oc get fenceagentsremediation,fenceagentsremediationtemplate,selfnoderemediation,storagebasedremediation,storagebasedremediationconfig,machinedeletionremediation \
-		-A --no-headers -o custom-columns=\
+	for resource in fenceagentsremediation fenceagentsremediationtemplate selfnoderemediation \
+		storagebasedremediation storagebasedremediationconfig machinedeletionremediation; do
+		echo "  [$resource]"
+		if ! rows="$(oc get "$resource" -A --no-headers -o custom-columns=\
 'NS:.metadata.namespace,N:.metadata.name,F:.metadata.finalizers,R:.status.conditions[*].reason,P:.status.phase' \
-		2>/dev/null |
-		awk '
+			2>&1)"; then
+			echo "  <read failed: $rows>"
+			continue
+		fi
+		if [ -z "$rows" ] || [ "$rows" = "No resources found" ]; then
+			echo "  none"
+			continue
+		fi
+		echo "$rows" | awk '
 			BEGIN {
 				printf "  %-38s %-38s %-28s %-32s %s\n", "NAMESPACE", "NAME", "FINALIZERS", "REASONS", "PHASE"
 			}
@@ -124,30 +132,46 @@ crs() {
 				printf "  %-38s %-38s %-28s %-32s %s\n", $1, $2, finalizers, reasons, phase
 				seen++
 			}
-			END { if (seen == 0) print "  none" }
 		'
+	done
 }
 
 # boundary_namespaces lists the namespaces the boundary specs own, discovered
 # by the label EnsureLabeledNamespace stamps on them so nothing foreign is
 # ever shown or implied.
 boundary_namespaces() {
-	oc get namespaces -l "$BOUNDARY_LABEL" --no-headers 2>/dev/null | awk '{ print $1 }'
+	oc get namespaces -l "$BOUNDARY_LABEL" --no-headers -o custom-columns='N:.metadata.name'
 }
 
 # artifacts prints the privileged resources that must never exist inside the
 # boundary namespaces, plus the cluster-scoped ClusterRoleBindings whose names
-# are derived from those namespaces. All names are read from the cluster, so
-# an empty block is the pass state and any line is a finding.
+# are derived from those namespaces. Standard Kubernetes accounts are excluded.
 artifacts() {
-	for bns in $(boundary_namespaces); do
+	for bns in $1; do
 		echo "  [$bns]"
 		for resource in serviceaccount persistentvolumeclaim daemonset networkpolicy job; do
-			oc get "$resource" -n "$bns" --no-headers 2>/dev/null |
-				awk -v r="$resource" '{ printf "    %-20s %s\n", r, $0 }'
+			case "$resource" in
+			serviceaccount) expected="sbr-agent" ;;
+			persistentvolumeclaim) expected="test-sbrc-boundary-shared-storage" ;;
+			daemonset | networkpolicy) expected="sbr-agent-test-sbrc-boundary" ;;
+			job) expected="test-sbrc-boundary-sbr-device-init" ;;
+			esac
+			if rows="$(oc get "$resource" -n "$bns" --no-headers -o custom-columns='N:.metadata.name' 2>&1)"; then
+				echo "$rows" | awk -v r="$resource" -v expected="$expected" \
+					'$1 == expected { printf "    %-20s %s\n", r, $1 }'
+			else
+				echo "    <$resource read failed: $rows>"
+			fi
 		done
-		oc get clusterrolebindings --no-headers -o custom-columns='N:.metadata.name' 2>/dev/null |
-			awk -v bns="$bns" '$1 ~ bns { printf "    %-20s %s\n", "clusterrolebinding", $1 }'
+		if rows="$(oc get clusterrolebindings --no-headers -o custom-columns='N:.metadata.name' 2>&1)"; then
+			echo "$rows" | awk -v bns="$bns" \
+				'$1 == "sbr-agent-" bns "-test-sbrc-boundary" ||
+				 $1 == "sbr-operator-sbr-agent-privileged-scc-" bns {
+					printf "    %-20s %s\n", "clusterrolebinding", $1
+				}'
+		else
+			echo "    <clusterrolebinding read failed: $rows>"
+		fi
 	done
 }
 
@@ -174,10 +198,13 @@ snapshot() {
 	crs
 
 	echo
-	echo "=== boundary-namespace artifacts (any line is the critical finding) ==="
-	bns_list="$(boundary_namespaces)"
-	if [ -n "$bns_list" ]; then
-		artifacts
+	echo "=== SBR artifacts in boundary namespaces (resource rows indicate unexpected processing) ==="
+	if ! bns_list="$(boundary_namespaces 2>&1)"; then
+		echo "  <namespace read failed: $bns_list>"
+	elif [ "$bns_list" = "No resources found" ]; then
+		echo "  <no namespaces labelled $BOUNDARY_LABEL>"
+	elif [ -n "$bns_list" ]; then
+		artifacts "$bns_list"
 	else
 		echo "  <no namespaces labelled $BOUNDARY_LABEL>"
 	fi

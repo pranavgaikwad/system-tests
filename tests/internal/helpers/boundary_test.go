@@ -152,6 +152,46 @@ func TestFetchCRProcessingStateReportsMissingCR(t *testing.T) {
 	}
 }
 
+func TestCheckCRIgnored(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		finalizers []string
+		conditions []interface{}
+		phase      string
+		event      bool
+		wantError  bool
+	}{
+		{name: "ignored"},
+		{name: "finalizer", finalizers: []string{"test-finalizer"}, wantError: true},
+		{name: "condition", conditions: []interface{}{map[string]interface{}{"type": "Processing"}}, wantError: true},
+		{name: "phase", phase: "Started", wantError: true},
+		{name: "event", event: true, wantError: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			k8sClient := fake.NewClientBuilder().WithScheme(boundaryTestScheme(t)).
+				WithObjects(boundaryTestCR(testCase.finalizers, testCase.conditions, testCase.phase)).Build()
+			clientset := k8sfake.NewSimpleClientset()
+			if testCase.event {
+				_, err := clientset.CoreV1().Events(testBoundaryNamespace).Create(context.Background(),
+					&corev1.Event{
+						ObjectMeta: metav1.ObjectMeta{Name: "boundary-event", Namespace: testBoundaryNamespace},
+						InvolvedObject: corev1.ObjectReference{
+							Kind: boundaryTestGVK().Kind, Name: testBoundaryCRName, Namespace: testBoundaryNamespace,
+						},
+					}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := CheckCRIgnored(context.Background(), k8sClient, clientset, boundaryTestGVK(),
+				testBoundaryNamespace, testBoundaryCRName)
+			if (err != nil) != testCase.wantError {
+				t.Errorf("CheckCRIgnored error = %v, wantError = %t", err, testCase.wantError)
+			}
+		})
+	}
+}
+
 func TestFindCRConditionAndReason(t *testing.T) {
 	state := CRProcessingState{
 		Conditions: []map[string]interface{}{
@@ -159,14 +199,14 @@ func TestFindCRConditionAndReason(t *testing.T) {
 			{"type": "Succeeded", "status": "Unknown", "reason": "RemediationStarted"},
 		},
 	}
-	found := FindCRCondition(state, "Succeeded")
+	found := findCRCondition(state, "Succeeded")
 	if found == nil {
 		t.Fatal("expected to find the Succeeded condition")
 	}
 	if found["status"] != "Unknown" {
 		t.Errorf("expected Succeeded status Unknown, got %v", found["status"])
 	}
-	if FindCRCondition(state, "Disabled") != nil {
+	if findCRCondition(state, "Disabled") != nil {
 		t.Error("expected no Disabled condition to be found")
 	}
 	if reason := CRConditionReason(state, "Processing"); reason != "RemediationStarted" {
@@ -194,29 +234,37 @@ func TestEnsureLabeledNamespaceCreatesAndLabels(t *testing.T) {
 			BoundaryNamespaceLabel, namespace.Labels)
 	}
 
-	// An existing namespace must be labeled, not replaced.
-	namespace.Annotations = map[string]string{"owner": "someone-else"}
-	if err := k8sClient.Update(context.Background(), namespace); err != nil {
-		t.Fatalf("failed to annotate the namespace: %v", err)
-	}
 	if err := EnsureLabeledNamespace(context.Background(), k8sClient, testBoundaryNamespace); err != nil {
 		t.Fatalf("second EnsureLabeledNamespace failed: %v", err)
 	}
+}
+
+func TestBoundaryNamespaceRejectsUnownedNamespace(t *testing.T) {
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: testBoundaryNamespace, Annotations: map[string]string{"owner": "someone-else"},
+	}}
+	k8sClient := fake.NewClientBuilder().WithScheme(boundaryTestScheme(t)).WithObjects(namespace).Build()
+	if err := EnsureLabeledNamespace(context.Background(), k8sClient, testBoundaryNamespace); err == nil {
+		t.Fatal("expected refusal to adopt an unowned namespace")
+	}
+	if err := DeleteNamespaceAndWait(context.Background(), k8sClient, testBoundaryNamespace,
+		testBoundaryTimeout, 10*time.Millisecond); err == nil {
+		t.Fatal("expected refusal to delete an unowned namespace")
+	}
 	if err := k8sClient.Get(context.Background(), client.ObjectKey{Name: testBoundaryNamespace},
 		namespace); err != nil {
-		t.Fatalf("failed to re-read the namespace: %v", err)
+		t.Fatalf("unowned namespace must remain: %v", err)
 	}
-	if namespace.Annotations["owner"] != "someone-else" {
-		t.Error("an existing namespace must keep its annotations when labeled")
-	}
-	if namespace.Labels[BoundaryNamespaceLabel] != "true" {
-		t.Error("an existing namespace must still gain the boundary label")
+	if namespace.Labels[BoundaryNamespaceLabel] != "" || namespace.Annotations["owner"] != "someone-else" {
+		t.Fatalf("unowned namespace changed: %+v", namespace)
 	}
 }
 
 func TestDeleteNamespaceAndWaitRemovesExistingAndToleratesMissing(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithScheme(boundaryTestScheme(t)).
-		WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testBoundaryNamespace}}).
+		WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: testBoundaryNamespace, Labels: map[string]string{BoundaryNamespaceLabel: "true"},
+		}}).
 		Build()
 
 	if err := DeleteNamespaceAndWait(context.Background(), k8sClient, testBoundaryNamespace,
