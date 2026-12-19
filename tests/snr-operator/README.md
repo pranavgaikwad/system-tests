@@ -404,9 +404,21 @@ the manager to its `RemediationSkippedNodeNotFound` terminal state while the
 identical tenant CR keeps no phase, conditions, finalizer or events. The
 merged peer-health spec isolates one worker's agent from the api-server only
 (blackhole routes to the api-server ClusterIPs, peers left reachable,
-`minPeersForRemediation` pinned to 1). It checks configured timers before the fault.
+`minPeersForRemediation` pinned to 1).
+Before the fault, it reads the live `self-node-remediation-config` timers and the selected node's watchdog annotation.
+Unset config fields use CRD defaults: API interval `15s`, API timeout `5s`, API-error threshold `3`,
+peer dial `5s`, peer request `7s`, peer API timeout `5s`, and no-response interval `30s`.
+The `self-node-remediation.medik8s.io/watchdog-timeout` annotation supplies nonnegative integer seconds.
+The consultation bound is `maxApiErrorThreshold * (apiCheckInterval + apiServerTimeout) + peerDialTimeout + peerRequestTimeout + peerApiServerTimeout`.
+The trusted-response bound adds the watchdog timeout and a one-minute allowance for reboot and node-state propagation.
+The foreign-response bound also adds `maxTimeForNoPeersResponse`.
+Before injection, the foreign bound must fit the three-minute observation.
+The trusted bound must fit the five-minute fault minus that observation and one `5s` poll interval.
+Unsupported settings cause a skip with the effective values and instructions to reduce them.
+The default config timers do not fit these windows with the one-minute allowance, even with a zero watchdog timeout.
 The foreign half must preserve the node's boot ID, Ready state, and creation timestamp during three minutes of verified isolation.
 The spec then creates the trusted copy for the same node while the same fault still applies.
+After creation, the complete trusted bound must fit the actual time left from the isolation start, minus one poll interval.
 Reboot initiation must precede the fault deadline.
 Survival alone does not prove a peer response.
 Shared cleanup covers recovery after either half.
