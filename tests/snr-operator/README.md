@@ -396,7 +396,7 @@ and rapid successive changes.
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:smoke" --focus="manages the agent DaemonSet NetworkPolicy" ./tests/snr-operator/...`
 - **Pass criteria**: `NetworkPolicy` exists, owned by the config CR, with the expected static rules; recreated after deletion; `ipBlock` egress rule tracks `EndpointHealthCheckUrl` through resolution, a DNS flip, and rapid changes, converging to and holding a single rule with no allow-all fallback. See [docs/TESTCASES/rhwa-1645.md](../../docs/TESTCASES/rhwa-1645.md).
 
-### 22. Trusted-Namespace Boundary: Manager Gate and Peer-Health Skip ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
+### 23. Trusted-Namespace Boundary: Manager Gate and Peer-Health Skip ([RHWA-2455](https://redhat.atlassian.net/browse/RHWA-2455))
 
 Verifies the CVE-2026-133354 controller-side guard on both SNR readers of
 `SelfNodeRemediation`. A trusted CR naming a synthetic node is processed by
