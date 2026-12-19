@@ -358,6 +358,22 @@ FAR, SNR, SBR and MDR together. See
 [tests/role_admission/README.md](../role_admission/README.md) and
 [docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453.md).
 
+### 23. Verify the Peer-Health Trusted-Namespace Boundary ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+One worker loses agent access to the Kubernetes Service while peer agents remain reachable.
+A foreign `SelfNodeRemediation` must leave that node unchanged.
+A trusted copy must start its reboot before the same isolation expires.
+The observation windows include the configured timers and watchdog timeout.
+The spec restores the original peer count and removes the routes and both requests.
+
+- **Operators**: SNR 5.8 candidate build with the controller and peer-health namespace guards.
+- **Cluster**: At least two Ready workers.
+- **Destructive**: One worker reboot. The spec skips if its required fault exceeds 15 minutes.
+- **Standalone**: `ginkgo -v --label-filter="operator:snr && stability:candidate" --focus="Peer-Health Trusted-Namespace Boundary" ./tests/snr-operator/...`
+- **Watching it**: `tools/watch/boundary-watch.sh --loop`.
+- **Pass criteria**: Foreign request stays inert. Trusted request starts a reboot during isolation. The same node returns with a new boot ID.
+- **Specification**: [RHWA-2453](../../docs/TESTCASES/rhwa-2453.md).
+
 ### 20. Verify an Isolated SNR Agent Honours the Configured minPeersForRemediation ([RHWA-1972](https://redhat.atlassian.net/browse/RHWA-1972))
 
 Regression test for [RHWA-1872](https://redhat.atlassian.net/browse/RHWA-1872):

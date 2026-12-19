@@ -18,6 +18,7 @@ for the person running the test, not for the test itself.
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
+| [`boundary-watch.sh`](boundary-watch.sh) | CR finalizers, condition reasons, phases, node cordons and boot IDs, and the seven foreign SBR artifacts | [RHWA-2453](../../docs/TESTCASES/rhwa-2453.md) |
 | [`medik8s-controller-logs.sh`](medik8s-controller-logs.sh) | Live controller-manager logs for the remediation operators (FAR, SNR, SBR, MDR by default), filtered to the trusted-namespace gate's `Ignoring <Kind> in untrusted namespace` denial lines | [`rhwa-2453`](../../docs/TESTCASES/rhwa-2453.md) — the live signal that a controller *ignored* a foreign-namespace CR |
 | [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Live controller-manager logs for any medik8s operator, filtered to webhook/admission lines, plus the kube-apiserver audit log | [`rhwa-pr-411`](../../docs/TESTCASES/rhwa-pr-411.md) — the only live signal for an admission webhook *rejection*, since a denied create leaves no CR and no Event |
 
@@ -85,6 +86,36 @@ During release, the ownership annotation disappears and the pending condition cl
 
 The script marks changed lines with `*`. Missing fields appear as `<unset>`, and failed API reads have explicit messages.
 The display provides diagnostics. It cannot establish that a transient CR or taint never existed between reads.
+
+## `boundary-watch.sh`
+
+```bash
+watch -n 5 -d tools/watch/boundary-watch.sh
+tools/watch/boundary-watch.sh --loop
+tools/watch/boundary-watch.sh
+```
+
+The script uses `oc`, POSIX `awk`, and Bash 3.2 syntax.
+`BOUNDARY_WATCH_NS` selects the operator namespace.
+The default is `openshift-workload-availability`.
+The script discovers test namespaces through `test.medik8s.io/boundary-test=true`.
+It checks the exact artifact names for config `test-sbrc-boundary`.
+
+| Block | Shows |
+| --- | --- |
+| Nodes | Ready state, cordon, boot ID prefix, and taint keys |
+| Boundary CRs | All four remediation kinds, FAR templates, and SBR configs across namespaces |
+| Foreign SBR artifacts | ServiceAccount, PVC, DaemonSet, NetworkPolicy, Job, and both ClusterRoleBindings |
+| Operator pods | Pod readiness, status, age, and node |
+
+Record boot IDs before the run.
+Foreign CR finalizers, reasons, and phases must remain empty.
+Trusted CRs must gain their expected reasons.
+The SBR cordon must appear and then clear without a changed boot ID.
+The SNR peer-health trusted request must change its target boot ID.
+Artifact rows indicate unexpected foreign config processing.
+Read failures appear explicitly.
+The display provides diagnostics, not test assertions.
 
 ## `medik8s-controller-logs.sh`
 

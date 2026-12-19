@@ -176,6 +176,15 @@ const (
 	// OutOfServiceTaint remediation strategy (standard K8s taint).
 	OutOfServiceTaintKey = "node.kubernetes.io/out-of-service"
 
+	// SNRUntrustedNamespaceLogMsg identifies denial evidence in agent logs.
+	SNRUntrustedNamespaceLogMsg = "Ignoring SelfNodeRemediation in untrusted namespace"
+	// BoundaryTenantNamespace contains the foreign peer-health remediation CR.
+	BoundaryTenantNamespace = "snr-boundary-tenant"
+	// BoundaryPeerHealthMinPeers makes one peer verdict sufficient in both checks.
+	BoundaryPeerHealthMinPeers = int64(1)
+	// BoundaryLogWindow bounds the diagnostic agent log search.
+	BoundaryLogWindow = 5 * time.Minute
+
 	// MinReadyMasterNodes is the minimum number of Ready master nodes
 	// required for master remediation tests (etcd quorum safety).
 	MinReadyMasterNodes = 3

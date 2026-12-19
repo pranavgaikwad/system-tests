@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -18,6 +19,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -94,6 +97,103 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 				// controller ignores it.
 				for _, operator := range boundaryOperators() {
 					exerciseOperatorBoundary(ctx, operator, roleadmissionparams.TestNodeName, namespace, nil)
+				}
+
+				for _, operator := range boundaryOperators() {
+					if operator.name == "SBR" {
+						continue
+					}
+
+					By(fmt.Sprintf("%s: processing the identical CR in the operator namespace and checking clean removal",
+						operator.name))
+
+					exerciseTrustedBoundary(ctx, operator, medik8sparams.OperatorNs)
+				}
+
+				By("FAR: processing the identical CR in a generated prefix-trusted namespace and checking clean removal")
+
+				prefixNamespace := createTrustedBoundaryNamespace(ctx)
+				farOperator := boundaryOperators()[0]
+				exerciseTrustedBoundary(ctx, farOperator, prefixNamespace.Name)
+				Expect(deleteBoundaryNamespace(ctx, prefixNamespace)).To(Succeed())
+
+				By("MDR: processing the identical CR in openshift-machine-api and checking clean removal")
+
+				exerciseTrustedBoundary(ctx, boundaryOperators()[3], "openshift-machine-api")
+
+				By("SBR: creating a foreign detect-only config with the deployed shared storage class")
+
+				trustedConfig := readTrustedBoundaryConfig(ctx)
+				sharedStorageClass, _, configErr := unstructured.NestedString(
+					trustedConfig.Object, "spec", "sharedStorageClass")
+				Expect(configErr).ToNot(HaveOccurred())
+				Expect(sharedStorageClass).ToNot(BeEmpty())
+				configOperator := boundaryOperator{
+					name: "SBR", kind: "StorageBasedRemediationConfig", group: roleadmissionparams.SBRCRDGroup,
+					spec: map[string]interface{}{
+						"sharedStorageClass": sharedStorageClass,
+						"detectOnlyMode":     roleadmissionparams.DefaultSBRCDetectOnlyMode,
+					},
+				}
+				foreignConfig := buildBoundaryCR(configOperator, "test-sbrc-boundary", namespace.Name)
+				deferBoundaryResourceDeletion(ctx, configOperator, foreignConfig)
+				Expect(APIClient.Create(ctx, foreignConfig)).To(Succeed())
+
+				By("SBR: verifying the foreign config stays inert and creates no privileged artifacts")
+
+				Consistently(func() error {
+					if err := verifyForeignCRIsIgnored(ctx, configOperator, foreignConfig.GetName(), namespace.Name); err != nil {
+						return err
+					}
+
+					return assertNoPrivilegedConfigArtifacts(ctx, namespace.Name, foreignConfig.GetName())
+				}, medik8sparams.BoundaryObservationTimeout, roleadmissionparams.DefaultPollInterval).Should(Succeed())
+
+				By("SBR: deleting the foreign config and checking clean removal")
+
+				deleteCheckedBoundaryCR(ctx, configOperator, foreignConfig.GetName(), namespace.Name)
+
+				By("SBR: verifying the deployed trusted config created its ServiceAccount and both ClusterRoleBindings")
+
+				_, serviceAccountErr := APIClient.CoreV1Interface.ServiceAccounts(medik8sparams.OperatorNs).Get(
+					ctx, "sbr-agent", metav1.GetOptions{})
+				Expect(serviceAccountErr).ToNot(HaveOccurred())
+				for _, bindingName := range []string{
+					"sbr-agent-" + medik8sparams.OperatorNs + "-" + roleadmissionparams.DefaultSBRCName,
+					"sbr-operator-sbr-agent-privileged-scc-" + medik8sparams.OperatorNs,
+				} {
+					_, bindingErr := APIClient.K8sClient.RbacV1().ClusterRoleBindings().Get(ctx, bindingName, metav1.GetOptions{})
+					Expect(bindingErr).ToNot(HaveOccurred(), "Trusted config must create ClusterRoleBinding %s", bindingName)
+				}
+
+				By("FAR: creating a trusted template with status validation for one synthetic node")
+
+				templateOperator := farOperator
+				templateOperator.kind = "FenceAgentsRemediationTemplate"
+				trustedTemplate := buildBoundaryTemplate(templateOperator, medik8sparams.OperatorNs)
+				deferBoundaryResourceDeletion(ctx, templateOperator, trustedTemplate)
+				Expect(APIClient.Create(ctx, trustedTemplate)).To(Succeed())
+
+				By("FAR: verifying the trusted template status command reaches ValidationFailed")
+
+				assertBoundaryTemplateValidated(ctx, trustedTemplate)
+
+				By("FAR: creating the identical template in the tenant namespace")
+
+				foreignTemplate := buildBoundaryTemplate(templateOperator, namespace.Name)
+				deferBoundaryResourceDeletion(ctx, templateOperator, foreignTemplate)
+				Expect(APIClient.Create(ctx, foreignTemplate)).To(Succeed())
+
+				By("FAR: verifying the foreign template has no conditions, events, or finalizer")
+
+				Consistently(func() error {
+					return verifyForeignCRIsIgnored(ctx, templateOperator, foreignTemplate.GetName(), namespace.Name)
+				}, medik8sparams.BoundaryObservationTimeout, roleadmissionparams.DefaultPollInterval).Should(Succeed())
+
+				By("FAR: deleting both templates and checking clean removal")
+
+				for _, template := range []*unstructured.Unstructured{trustedTemplate, foreignTemplate} {
+					deleteCheckedBoundaryCR(ctx, templateOperator, template.GetName(), template.GetNamespace())
 				}
 			})
 
@@ -188,6 +288,48 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 
 				Expect(baseline.verifyNotRemediated(ctx)).To(Succeed(),
 					"A foreign-namespace remediation CR must never remediate node %s", targetNodeName)
+
+				By("SBR: creating a trusted remediation for the real target with cleanup registered first")
+
+				readTrustedBoundaryConfig(ctx)
+				prefixNamespace := createTrustedBoundaryNamespace(ctx)
+				sbrOperator := boundaryOperators()[2]
+				trustedSBR := buildBoundaryCR(sbrOperator, targetNodeName, prefixNamespace.Name)
+				DeferCleanup(func() {
+					_, patchErr := APIClient.CoreV1Interface.Nodes().Patch(ctx, targetNodeName, types.MergePatchType,
+						[]byte(`{"spec":{"unschedulable":false}}`), metav1.PatchOptions{})
+					if patchErr != nil {
+						GinkgoWriter.Printf("WARNING: failed to uncordon node %s: %v\n", targetNodeName, patchErr)
+					}
+				})
+				deferBoundaryResourceDeletion(ctx, sbrOperator, trustedSBR)
+				Expect(APIClient.Create(ctx, trustedSBR)).To(Succeed())
+
+				By("SBR: verifying the trusted remediation gains its finalizer and cordons the target without reboot")
+
+				Eventually(func() error {
+					state, stateErr := helpers.FetchCRProcessingState(ctx, APIClient, EventsClient, sbrOperator.gvk(),
+						prefixNamespace.Name, targetNodeName)
+					if stateErr != nil {
+						return stateErr
+					}
+					if !slices.Contains(state.Finalizers, "medik8s.io/sbr-remediation-finalizer") {
+						return fmt.Errorf("trusted SBR must gain medik8s.io/sbr-remediation-finalizer")
+					}
+
+					return verifyBoundaryCordon(ctx, baseline, true)
+				}, medik8sparams.DefaultTimeout, roleadmissionparams.DefaultPollInterval).Should(Succeed())
+
+				By("SBR: deleting the trusted remediation and checking finalizer release and normal uncordon")
+
+				deleteCheckedBoundaryCR(ctx, sbrOperator, targetNodeName, prefixNamespace.Name)
+				Eventually(func() error {
+					return verifyBoundaryCordon(ctx, baseline, false)
+				}, medik8sparams.DefaultTimeout, roleadmissionparams.DefaultPollInterval).Should(Succeed())
+
+				By("SBR: verifying the target boot ID did not change during the trusted cordon cycle")
+
+				Expect(baseline.verifyNotRemediated(ctx)).To(Succeed())
 			})
 	})
 

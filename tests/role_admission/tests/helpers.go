@@ -287,6 +287,7 @@ func createBoundaryNamespace(ctx context.Context) *corev1.Namespace {
 	namespace := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: "namespace-boundary-",
+			Labels:       map[string]string{helpers.BoundaryNamespaceLabel: "true"},
 		},
 	}
 	Expect(APIClient.Create(ctx, namespace)).To(Succeed(),
@@ -370,6 +371,25 @@ func verifyForeignCRIsIgnored(
 	if len(conditions) > 0 {
 		return fmt.Errorf("foreign %s %s/%s must not gain status conditions, got %d",
 			operator.kind, namespace, crName, len(conditions))
+	}
+
+	phase, _, err := unstructured.NestedString(liveCR.Object, "status", "phase")
+	if err != nil {
+		return err
+	}
+	if phase != "" {
+		return fmt.Errorf("foreign %s %s/%s must not gain status phase %q",
+			operator.kind, namespace, crName, phase)
+	}
+	events, err := helpers.ListEventsForObject(ctx, EventsClient, helpers.InvolvedObjectRef{
+		Kind: operator.kind, Name: crName, Namespace: namespace, UID: string(liveCR.GetUID()),
+	})
+	if err != nil {
+		return err
+	}
+	if len(events) != 0 {
+		return fmt.Errorf("foreign %s %s/%s must not gain events, got %d",
+			operator.kind, namespace, crName, len(events))
 	}
 
 	return nil

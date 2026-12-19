@@ -13,6 +13,10 @@ const (
 	OperatorNs = "openshift-workload-availability"
 	// DefaultTimeout represents the default timeout.
 	DefaultTimeout = 300 * time.Second
+	// TrustedNamespacePrefix identifies the namespace and its dash-prefixed children that operators trust.
+	TrustedNamespacePrefix = "openshift-workload-availability"
+	// BoundaryObservationTimeout bounds the check that a foreign CR remains untouched.
+	BoundaryObservationTimeout = 2 * time.Minute
 
 	// DefaultWorkloadImage is used when WORKLOAD_IMAGE is not set. It is
 	// suitable for local connected runs; CI and disconnected clusters can
