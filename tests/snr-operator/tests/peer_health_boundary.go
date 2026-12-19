@@ -137,7 +137,7 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 
 				By("Checking the configured SNR timers fit the observation and isolation windows")
 
-				trustedResponseBound := checkBoundaryPeerTimers(ctx, baseline)
+				trustedResponseBound, foreignObservation, isolationDuration := checkBoundaryPeerTimers(ctx, baseline)
 				DeferCleanup(func() {
 					By("DeferCleanup: removing both CRs, blackhole routes, and waiting for node and agent recovery")
 
@@ -174,8 +174,8 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 				By("Isolating the agent from the api-server while every peer stays reachable")
 
 				isolationStart := time.Now()
-				isolationDeadline := isolationStart.Add(snrparams.IsolationRebootHoldDuration)
-				isolationDone := isolateAgentInBackground(agent, snrparams.IsolationRebootHoldDuration)
+				isolationDeadline := isolationStart.Add(isolationDuration)
+				isolationDone := isolateAgentInBackground(agent, isolationDuration)
 
 				By("Waiting for the blackhole routes to be applied inside the agent pod")
 
@@ -202,8 +202,7 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 					}
 
 					return nil
-				}, snrparams.IsolationHoldDuration+snrparams.RebootSettleWindow,
-					snrparams.DefaultPollInterval).Should(Succeed())
+				}, foreignObservation, snrparams.DefaultPollInterval).Should(Succeed())
 
 				By("Verifying the foreign CR was never processed")
 
@@ -221,8 +220,7 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 				remaining := time.Until(isolationDeadline) - snrparams.DefaultPollInterval
 				Expect(trustedResponseBound).To(BeNumerically("<", remaining),
 					"Complete trusted-response bound %s must fit actual remaining isolation %s after CR creation. "+
-						"Reduce SNRC apiCheckInterval, apiServerTimeout, maxApiErrorThreshold, peerDialTimeout, "+
-						"peerRequestTimeout, peerApiServerTimeout, or the target watchdog timeout",
+						"Route checks, foreign CR checks, and trusted CR creation must fit the reserved setup time",
 					trustedResponseBound, remaining)
 				isolationCompleted := false
 				// The route script removes routes only at its deadline. A reboot can
@@ -268,7 +266,7 @@ var _ = Describe("SNR Peer-Health Trusted-Namespace Boundary",
 			})
 	})
 
-func checkBoundaryPeerTimers(ctx context.Context, targetNode *corev1.Node) time.Duration {
+func checkBoundaryPeerTimers(ctx context.Context, targetNode *corev1.Node) (time.Duration, time.Duration, time.Duration) {
 	snrc := snrcForPatch()
 	Expect(APIClient.Get(ctx, client.ObjectKeyFromObject(snrc), snrc)).To(Succeed())
 	// Use the SNR CRD defaults only when the live config omits a field.
@@ -309,18 +307,27 @@ func checkBoundaryPeerTimers(ctx context.Context, targetNode *corev1.Node) time.
 	nodeObservationAllowance := snrparams.RebootSettleWindow
 	trustedResponseBound := consultationBound + watchdogTimeout + nodeObservationAllowance
 	foreignResponseBound := trustedResponseBound + timers["maxTimeForNoPeersResponse"]
-	observation := snrparams.IsolationHoldDuration + snrparams.RebootSettleWindow
-	trustedBudget := snrparams.IsolationRebootHoldDuration - observation - snrparams.DefaultPollInterval
-	if foreignResponseBound >= observation || trustedResponseBound >= trustedBudget {
-		Skip(fmt.Sprintf("SNR peer-health timing does not fit: foreign bound %s must be < %s, "+
-			"trusted bound %s must be < %s before injection. SNRC %s timers=%v, maxApiErrorThreshold=%d, "+
+	// Reserve the full initial route wait plus one minute for further route checks,
+	// the foreign CR check, and trusted CR creation. Keep other isolation specs unchanged.
+	setupReserve := snrparams.IsolationHoldDuration + time.Minute
+	observationReserve := snrparams.DefaultPollInterval
+	pollReserve := snrparams.DefaultPollInterval
+	observation := max(snrparams.IsolationHoldDuration+snrparams.RebootSettleWindow,
+		foreignResponseBound+observationReserve)
+	fault := max(snrparams.IsolationRebootHoldDuration,
+		observation+trustedResponseBound+setupReserve+pollReserve)
+	const maxFaultDuration = 15 * time.Minute
+	if fault > maxFaultDuration {
+		Skip(fmt.Sprintf("SNR peer-health timing requires fault %s beyond the %s limit: "+
+			"foreign bound=%s, observation=%s, trusted bound=%s, setup reserve=%s, poll reserve=%s. "+
+			"SNRC %s timers=%v, maxApiErrorThreshold=%d, "+
 			"node %s watchdog-timeout=%s, node observation allowance=%s. "+
 			"Reduce these SNRC timers, maxApiErrorThreshold, or the target watchdog timeout before retrying",
-			foreignResponseBound, observation, trustedResponseBound, trustedBudget,
+			fault, maxFaultDuration, foreignResponseBound, observation, trustedResponseBound, setupReserve, pollReserve,
 			snrparams.SNRConfigName, timers, threshold, targetNode.Name, watchdogTimeout, nodeObservationAllowance))
 	}
 
-	return trustedResponseBound
+	return trustedResponseBound, observation, fault
 }
 
 func prepareAPIOnlyIsolatedAgent(ctx context.Context, nodeName, resolvedRouteTool string) isolatedAgent {
@@ -356,10 +363,11 @@ func isolateAgentInBackground(agent isolatedAgent, hold time.Duration) <-chan er
 			agent.routeTool, ipFamilyFlag(blockIP), blockIP)
 	}
 	fmt.Fprint(&script, "exit $rc")
+	execTimeout := max(snrparams.IsolationExecTimeout, hold+time.Minute)
 	done := make(chan error, 1)
 	go func() {
 		output, execErr := agentPod.ExecCommandWithTimeout(
-			[]string{"sh", "-c", script.String()}, snrparams.IsolationExecTimeout,
+			[]string{"sh", "-c", script.String()}, execTimeout,
 			snrparams.ManagerContainerName)
 		if execErr != nil {
 			done <- fmt.Errorf("isolation exec ended: %w (output: %q)", execErr, strings.TrimSpace(output.String()))

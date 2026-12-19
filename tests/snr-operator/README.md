@@ -412,11 +412,22 @@ The `self-node-remediation.medik8s.io/watchdog-timeout` annotation supplies nonn
 The consultation bound is `maxApiErrorThreshold * (apiCheckInterval + apiServerTimeout) + peerDialTimeout + peerRequestTimeout + peerApiServerTimeout`.
 The trusted-response bound adds the watchdog timeout and a one-minute allowance for reboot and node-state propagation.
 The foreign-response bound also adds `maxTimeForNoPeersResponse`.
-Before injection, the foreign bound must fit the three-minute observation.
-The trusted bound must fit the five-minute fault minus that observation and one `5s` poll interval.
-Unsupported settings cause a skip with the effective values and instructions to reduce them.
-The default config timers do not fit these windows with the one-minute allowance, even with a zero watchdog timeout.
-The foreign half must preserve the node's boot ID, Ready state, and creation timestamp during three minutes of verified isolation.
+Before injection, the spec derives `observation = max(180s, foreignResponseBound + 5s)`.
+It derives `fault = max(300s, observation + trustedResponseBound + 180s + 5s)`.
+The observation exceeds the complete foreign bound.
+The `180s` setup reserve covers the full `120s` initial route wait.
+It adds `60s` for further route checks, foreign CR checks, and trusted CR creation.
+The final `5s` reserves one poll interval.
+The exec timeout is `max(480s, fault + 60s)`, longer than the continuous fault.
+One background exec maintains both halves. No separate synchronous foreign-half injection remains.
+These derived durations do not change the shared isolation constants or unrelated minPeers specs.
+Only a derived fault above 15 minutes causes a timing skip, with the effective values and instructions to reduce them.
+The limit excludes setup before injection and recovery afterward.
+Default timers have consultation bound `77s`.
+With watchdog `0s`, trusted/foreign bounds are `137s`/`167s`, observation is `180s`, fault is `502s`, and exec timeout is `562s`.
+With watchdog `60s`, those bounds are `197s`/`227s`, observation is `232s`, fault is `614s`, and exec timeout is `674s`.
+Both default configurations therefore execute without manual timer changes.
+The foreign half must preserve the node's boot ID, Ready state, and creation timestamp throughout the derived observation.
 The spec then creates the trusted copy for the same node while the same fault still applies.
 After creation, the complete trusted bound must fit the actual time left from the isolation start, minus one poll interval.
 Reboot initiation must precede the fault deadline.
